@@ -1,277 +1,253 @@
 # Agents.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for coding agents working in this repository. Verified against the
+actual source tree and `package.json`; ignore stale claims in older docs
+(see [Documentation drift](#documentation-drift)). This file supersedes
+`CLAUDE.md`.
 
-# HAG Project - Claude Development Notes
+## What this repo is
 
-## Project Overview
+HAG (Home Assistant aGentic HVAC Automation) is a **Bun + TypeScript** CLI
+service that reads temperature sensors from Home Assistant and drives Mitsubishi
+climate entities (heat / cool / off, WindFree presets, defrost cycles). The
+decision engine is deterministic (XState v5); `useAi` is optional and disabled in
+all committed configs.
 
-HAG (Home Assistant aGentic HVAC Automation) is a TypeScript/Bun application that provides intelligent HVAC control through Home Assistant integration with optional AI-powered decision making.
+- Runtime: Bun (`>=1.0.0`), TypeScript with `experimentalDecorators`.
+- DI: `@needle-di/core`. State machines: `xstate` v5.
+- Config: YAML parsed by `yaml`, validated with `zod`.
+- Entry point: `src/main.ts` (guarded by `import.meta.main`).
+- Not Deno. README files that mention `deno task` are stale.
 
-This is the main HAG implementation using TypeScript with Bun runtime for optimal performance. A Deno variant is available at hag_ts_deno for comparison and experimentation.
+## Commands
 
-## Current Architecture
+Always use `bun` / `bunx`, never `npm` / `npx`.
 
-- **Runtime**: Bun v1.2.18
-- **Language**: TypeScript with experimental decorators
-- **Dependency Injection**: @needle-di/core for type-safe DI
-- **State Management**: XState v5 for HVAC state machine
-- **AI Integration**: LangChain v0.3 with OpenAI for intelligent decisions
-- **CLI Framework**: @std/cli (via npm:@jsr/std\_\_cli)
-- **Configuration**: Zod schemas with YAML/environment variable support
+| Task                                    | Command                                                                                   |
+| --------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Install                                 | `bun install`                                                                             |
+| Run dev (config `hvac_config_dev.yaml`) | `bun run dev`                                                                             |
+| Watch dev                               | `bun run dev:watch`                                                                       |
+| Validate a config only                  | `bun run src/main.ts validate --config config/hvac_config_dev.yaml`                       |
+| One-shot status                         | `bun run src/main.ts status --config config/hvac_config_dev.yaml`                         |
+| Manual override                         | `bun run src/main.ts override heat --temperature 22 --config config/hvac_config_dev.yaml` |
+| Environment info                        | `bun run src/main.ts env`                                                                 |
+| Help                                    | `bun run src/main.ts --help`                                                              |
+| All tests (includes network e2e)        | `bun test`                                                                                |
+| Offline tests                           | `bun run test:fast` (= unit + integration)                                                |
+| Unit / integration / perf / e2e         | `bun run test:unit` / `test:integration` / `test:performance` / `bun test tests/e2e/`     |
+| Watch / coverage                        | `bun run test:watch` / `bun run test:coverage`                                            |
+| Type check                              | `bun run check` (`tsc --noEmit`)                                                          |
+| Format                                  | `bun run fmt` (Prettier)                                                                  |
+| Lint                                    | `bun run lint` (`eslint src/ tests/`)                                                     |
+| Full CI                                 | `bun run ci` (all tests + check + lint)                                                   |
 
-## Development Commands
+Bun test timeout is 1000 ms (`--timeout 1000` in every script). There is **no**
+`build`, `prod:build`, or `prod:start` script. `bun run prod` just re-installs
+dependencies and runs the app; production actually starts via `start_hag.sh`.
 
-### Core Development
+**Definition of done for code changes:** `bun run check && bun run lint && bun run test:fast`.
 
-```bash
-bun run dev                  # Development mode
-bun run dev:watch            # Development with file watching
-bun run prod                 # Production mode
-bun run prod:build           # Build for production
-```
-
-### HVAC Testing Scripts
-
-The `scripts/` directory contains testing utilities that automatically load configuration from `config/hvac_config_dev.yaml`. All scripts use the correct Home Assistant URLs and authentication tokens from the config.
-
-```bash
-# Service calls - control HVAC entities directly
-bun run scripts/call_service.ts <domain>.<service> [--entity_id <entity>] [--key value]
-bun run scripts/call_service.ts climate.turn_off --entity_id climate.living_room_ac
-bun run scripts/call_service.ts climate.set_hvac_mode --entity_id climate.living_room_ac --hvac_mode cool
-
-# Status checking - validate current system state
-bun scripts/check_hvac_status.ts                  # Check all configured HVAC entities
-bun scripts/list_entities.ts climate              # Discover available climate entities
-bun scripts/discover_sensors.ts                   # Find temperature/outdoor sensors
-
-# Testing prompts - see scripts/hvac_prompts.md for test sequences
-# Scripts support timeout commands and can be chained for complex test scenarios
-```
-
-### Testing Methodology
-
-For testing HVAC automation behavior:
-
-1. Use service calls to set initial HVAC states
-2. Run the app with timeout to observe decision-making
-3. Validate final states match expected behavior
-4. Check logs for human-readable decision explanations
-
-### Testing
-
-```bash
-bun test                     # All tests
-bun run test:unit            # Unit tests only
-bun run test:integration     # Integration tests only
-bun run test:performance     # Performance tests only
-bun run test:watch           # Watch mode
-bun run test:coverage        # With coverage
-```
-
-### Quality & Build
-
-```bash
-bun run build               # Build application
-bun run check               # TypeScript type checking
-bun run fmt                 # Format code (Prettier)
-bun run lint                # Lint code (ESLint)
-bun run ci                  # Full CI pipeline
-```
-
-## Key Dependencies & Versions
-
-### Core Dependencies
-
-- `xstate`: ^5.20.1 (state machine)
-- `@langchain/core`: ^0.3.62 (AI framework)
-- `@langchain/openai`: ^0.5.18 (OpenAI integration)
-- `langchain`: ^0.3.29 (main library)
-- `@needle-di/core`: ^1.0.0 (dependency injection)
-- `zod`: ^4.0.4 (schema validation)
-- `yaml`: ^2.8.0 (configuration parsing)
-
-### Bun-Specific Dependencies
-
-- `@std/cli`: npm:@jsr/std\_\_cli@^1.0.20 (CLI framework)
-- `@std/assert`: npm:@jsr/std\_\_assert@^1.0.13 (assertions)
-- `@std/log`: npm:@jsr/std\_\_log@^0.224.14 (logging)
-- `dotenv`: ^17.2.0 (environment variables)
-- `minimist`: ^1.2.8 (argument parsing)
-
-### Development Dependencies
-
-- `@types/bun`: latest (Bun type definitions)
-- `typescript`: ^5.8.3 (TypeScript compiler)
-- `eslint`: ^9.30.1 (linting)
-- `prettier`: ^3.6.2 (formatting)
-- `vitest`: ^3.2.4 (additional testing utilities)
-
-## Configuration Structure
-
-### Main Configuration Files
-
-- `package.json`: Dependencies, scripts, metadata
-- `tsconfig.json`: TypeScript compiler options
-- `bun.lock`: Dependency lock file
-- `eslint.config.js`: ESLint configuration
-
-### Application Configuration
-
-- `src/config/config.ts`: Zod validation schemas
-- `config/hvac_config_*.yaml`: Environment-specific configs
-- `.env`: Environment variables
-
-## TypeScript Configuration
-
-```json
-{
-  "compilerOptions": {
-    "target": "ES2022",
-    "module": "ESNext",
-    "moduleResolution": "bundler",
-    "experimentalDecorators": true,
-    "emitDecoratorMetadata": true,
-    "types": ["bun-types"]
-  }
-}
-```
-
-## Project Structure
+## Architecture and data flow
 
 ```
-src/
-├── ai/                     # LangChain AI agent implementation
-│   ├── types/             # AI-specific types
-│   └── agent.ts           # Main AI agent
-├── config/                # Configuration loading and validation
-│   ├── config.ts          # Zod schemas
-│   └── loader.ts          # Configuration loader
-├── core/                  # Core system components
-│   ├── container.ts       # DI container
-│   ├── event-system.ts    # Event bus
-│   ├── exceptions.ts      # Custom exceptions
-│   ├── logging.ts         # Logging setup
-│   ├── module-registry.ts # Module registration
-│   └── types.ts           # Core types
-├── home-assistant/        # Home Assistant integration
-│   ├── client-xs.ts       # HA WebSocket/REST client (XState)
-│   ├── client.ts          # HA WebSocket/REST client
-│   └── models.ts          # HA data models
-├── hvac/                  # HVAC control logic
-│   ├── controller.ts      # Main HVAC controller
-│   ├── hvac-module.ts     # HVAC module registration
-│   └── state-machine.ts   # XState state machine
-├── types/                 # Shared TypeScript types
-│   └── common.ts          # Common type definitions
-└── main.ts                # CLI entry point
+src/main.ts (CLI: start | validate | status | override | env)
+  └─ ConfigLoader.loadSettings()
+       ├─ dotenv (.env optional)
+       ├─ resolve ${ENV_VAR} placeholders in YAML
+       ├─ apply HASS_* / HAG_* / OPENAI_API_KEY overrides
+       └─ SettingsSchema.parse()                        src/config/config.ts
+  └─ createContainer(settings)                         src/core/container.ts
+       ├─ ConfigLoader, LoggerService, EventBus, ModuleRegistry
+       ├─ HomeAssistantClient                          src/home-assistant/client.ts
+       ├─ HvacModule                                   src/hvac/hvac-module.ts
+       │    ├─ SensorHealthMonitor (+ Telegram/Null notifier)
+       │    ├─ HVACStateMachine                        src/hvac/state-machine.ts
+       │    └─ HVACController                          src/hvac/controller.ts
+       └─ HVACAgent (only if useAi)                    src/ai/agent.ts
+  └─ controller.start(): connect, start state machine, subscribe to
+     state_changed, read initial sensors, then evaluate on each change
+     (CyclingMonitor is created inside the state machine)
 ```
 
-## Testing Architecture
+### Key modules
+
+- `src/config/loader.ts` — config discovery, env resolution, env overrides,
+  Zod validation. Explicit `--config` wins; otherwise `HAG_CONFIG_FILE`, then
+  `config/hvac_config_${env}.yaml`, `config/hvac_config.yaml`,
+  `hvac_config.yaml`, `~/.config/hag/hvac_config.yaml`,
+  `/etc/hag/hvac_config.yaml`.
+- `src/home-assistant/client.ts` — `HomeAssistantClient` wraps an XState
+  connection machine (disconnected/connecting/connected/reconnecting/error).
+  WebSocket is used for service calls and event subscription; state reads go
+  over REST. Reconnect handling drives `HA_RECONNECTED` reconciliation.
+- `src/hvac/state-machine.ts` — the decision core: `createHVACMachine()`,
+  `HVACStrategy`, active-hours logic, heating/cooling thresholds, heating
+  rules (`includeUnits`), defrost timing/restoration, and a serialized
+  `HvacCommandQueue` with fail-safe `off` commands. It owns the
+  `CyclingMonitor`. The controller must not duplicate this logic.
+- `src/hvac/controller.ts` — lifecycle, HA event wiring, initial sensor
+  readings, sensor calibration, reconnect reconciliation, status reporting,
+  manual overrides. Evaluation is event-driven; there is no polling loop.
+- `src/hvac/sensor-health.ts` — per-role (hall/outdoor) freshness tracking,
+  debounced degraded mode, daily reminders, recovery callbacks, and connection
+  outage tracking. Fallback values keep control running in degraded mode. One
+  instance is shared by the state machine and the controller.
+- `src/hvac/notifier.ts` — `TelegramNotifier` / `NullNotifier`, selected by
+  `selectNotifier()`; alert transport failures must never break HVAC control.
+- `src/hvac/cycling-monitor.ts` — short-cycle detection used by aggressive
+  cycling handling.
+- `src/types/common.ts` — `SystemMode` (`auto|heat_only|cool_only|off`) vs
+  `HVACMode` (`heat|cool|off|auto`), shared HVAC/HA types.
+
+## Domain rules that are easy to get wrong
+
+- **System mode gates everything.** `off` disables evaluation; `heat_only` /
+  `cool_only` restrict the strategy; `auto` chooses heat or cool from sensor and
+  outdoor thresholds.
+- **Outdoor temperature gates heating/cooling.** Indoor thresholds alone are not
+  enough; respect `outdoorMin` / `outdoorMax`.
+- **Heating rules** (`heating.rules[].conditions.outdoorTemp.gt`) restrict which
+  enabled units run; use `actions.includeUnits`.
+- **Defrost** is per-entity (`hvacEntities[].defrost`) and configured under
+  `heating.defrost` (`temperatureThreshold`, `periodSeconds`, `durationSeconds`).
+  It must restore the previous mode/temperature afterward. Timers are one-shot
+  XState timers, which the tests drive with a fake clock.
+- **Active hours** use `start`, `startWeekday`, and `end`; weekday and weekend
+  starts differ. Evaluate in local wall-clock time.
+- **Degraded mode**: a stale/invalid sensor must not produce unsafe commands.
+  Retain the last valid reading where configured, notify once per episode after
+  the grace period, and re-evaluate on recovery or HA reconnect.
+- **Command ordering matters.** Do not bypass `HvacCommandQueue`; an `off`
+  fail-safe must supersede earlier batches and later commands must not land
+  after it.
+
+## Configuration
+
+- `src/config/config.ts` — Zod schemas (`SettingsSchema`, HVAC/app options).
+- `config/hvac_config_dev.yaml`, `hvac_config_prod.yaml`,
+  `hvac_config_test.yaml`, `hvac_config_unit_test.yaml` — environment configs.
+  `hvac_config_prod.yaml` is tracked and production-facing; `hvac_config_test.yaml`
+  is used by e2e tests.
+- `.env` (optional, gitignored) plus env overrides applied by the loader:
+  `HASS_WS_URL`, `HASS_REST_URL`, `HASS_TOKEN`, `HAG_LOG_LEVEL`, `HAG_USE_AI`,
+  `OPENAI_API_KEY`, `HAG_TEMP_SENSOR`, `HAG_OUTDOOR_SENSOR`,
+  `HAG_SYSTEM_MODE`, `HAG_CONFIG_FILE`.
+- Tracked YAML uses `${ENV_VAR}` placeholders; see
+  [Production configuration and secret policy](#production-configuration-and-secret-policy).
+- `package.json` — scripts and dependencies; lockfile is `bun.lockb`.
+- `tsconfig.json` — key options are `strict`, `types: ["bun-types"]`,
+  `experimentalDecorators`, `emitDecoratorMetadata`, `noEmit`,
+  `allowImportingTsExtensions`, `moduleResolution: "bundler"`.
+
+When adding configuration, update the Zod schema in `src/config/config.ts`, the
+relevant `config/hvac_config_*.yaml`, and (if it affects them) the config tests.
+
+## Testing
+
+Tests use Bun's Jest-compatible runner (`bun:test`) and live in `tests/`:
 
 ```
 tests/
-├── unit/                  # Component unit tests
-│   ├── ai/               # AI component tests
-│   ├── config/           # Configuration tests
-│   ├── core/             # Core system tests
-│   ├── home-assistant/   # HA client tests
-│   ├── hvac/             # HVAC logic tests
-│   └── types/            # Type definition tests
-├── integration/          # System integration tests
-│   ├── home-assistant.integration.test.ts
-│   └── hvac-system.integration.test.ts
-└── performance/          # Performance benchmarks
-    └── state-machine.perf.test.ts
+├── unit/
+│   ├── ai/                # AI agent tests
+│   ├── config/            # loader / settings / prod-config policy
+│   ├── core/              # container, event bus, exceptions
+│   ├── deploy/            # start_hag.sh launcher contract
+│   ├── home-assistant/    # HA client tests
+│   ├── hvac/              # state machine, strategies, defrost, sensors
+│   └── types/             # shared type tests
+├── integration/           # HA client + HVAC system integration
+├── performance/           # state-machine benchmark
+├── e2e/                   # real-Home-Assistant end-to-end tests
+└── test-helpers.ts
 ```
 
-## Development Guidelines
+- `tests/unit/hvac/harness.ts` is the offline harness for state-machine work:
+  `FakeClock`, `FakeHomeAssistantClient`, `makeOptions()`, `Harness`,
+  `RecordingNotifier`, `makeSensorHealth()`, `advance()`. It pins the wall clock
+  with `setSystemTime()` and contacts no network or device.
+- Prefer extending this harness over mocking ad hoc. Assert intent via
+  `ha.calls`, `ha.wire`, `ha.attempts`, and virtual time via `harness.advance()`.
+- Unit/integration tests must stay offline. They are fast and run in CI.
+- `tests/e2e/*.e2e.test.ts` need a real Home Assistant (config
+  `config/hvac_config_test.yaml`, token via `HASS_HassOptions__Token`) and will
+  fail without connectivity. Do not use them as the default verification loop.
+- `tests/unit/config/prod-config-policy.test.ts` pins the committed production
+  contract (active hours, alert enablement/placeholders, no token-shaped
+  literals). Update it together with `config/hvac_config_prod.yaml`.
+- `tests/unit/deploy/start-hag-launcher.test.ts` pins launcher behavior: the
+  secret-free contract, missing-variable failures, `HAG_DRY_RUN=1` rehearsal and
+  the credential-migration recipe.
+- Add new tests next to the closest existing category, keep the 1000 ms timeout
+  in mind, and avoid real timers where the fake clock can be used.
 
-### Dependency Injection Pattern
+## Development guidelines
+
+### Dependency injection
+
+`@needle-di/core` is used for type-safe registration and injection:
 
 ```typescript
-// Service registration
-this.container.bind({ provide: TYPES.Service, useClass: ServiceClass });
-this.container.bind({ provide: TYPES.Config, useValue: configObject });
+// Registration
+container.bind({ provide: TYPES.Service, useClass: ServiceClass });
+container.bind({ provide: TYPES.Config, useValue: configObject });
 
-// Service injection
+// Injection
 constructor(
   @inject(TYPES.Service) private service: ServiceType,
 ) {}
 ```
 
-### Error Handling
+DI decorators (`@injectable`, `@inject`) require `experimentalDecorators` +
+`emitDecoratorMetadata`.
 
-- Use `{ error }` object wrapping for logger methods
-- Check `error instanceof Error` before accessing `.name` property
-- Use `import type` for decorator parameter types to avoid metadata issues
+### Type safety and decorators
 
-### Type Safety
+- Use `import type` for types used only in decorator signatures/annotations to
+  avoid decorator metadata issues.
+- Cast to `any` only where library compatibility demands it (e.g. LangChain).
+- Add `override` for inherited properties such as `Error.cause`.
 
-- Use `import type` for types used only in decorators
-- Cast types as `any` when needed for library compatibility (e.g., LangChain)
-- Add `override` modifier for inherited properties like `Error.cause`
+### Error handling
 
-## Common Issues & Solutions
+- Use the project helpers: `toError`, `getErrorMessage`, `extractErrorDetails`,
+  and typed exceptions in `src/core/exceptions.ts`.
+- Loggers take the error as the second argument; check `error instanceof Error`
+  before reading `.name` / `.message`.
 
-### Build Warnings
+### Home Assistant WebSocket
 
-- `experimentalDecorators` deprecation warning is expected and unavoidable
-- Required for @needle-di/core dependency injection to work
-- Will need library updates when new decorator standard is finalized
+- The native WebSocket API requires event listeners rather than async iteration.
+- Connection state must be tracked manually (the XState connection machine does
+  this in `HomeAssistantClient`).
 
-### Bun-Specific Considerations
+### Expected warning
 
-- Use `bun run check` for TypeScript type checking
-- Bun's fast startup and execution improve development experience
-- Native support for TypeScript without transpilation step
-- Built-in test runner with Jest-compatible API
+- The TypeScript `experimentalDecorators` deprecation warning is expected and
+  unavoidable while `@needle-di/core` relies on legacy decorators.
 
-### WebSocket Connection
+## Conventions
 
-- Native WebSocket API requires different error handling pattern
-- Use event listeners instead of async iteration
-- Connection state management needs manual tracking
+- Imports use explicit `.ts` extensions (Bun/bundler resolution); tests import
+  source via relative paths.
+- Match existing formatting (Prettier, double quotes, semicolons). Do not add
+  explanatory comments unless they capture a non-obvious invariant.
+- Run typecheck and lint after each batch of code changes.
+- Keep domain logic in the state machine; the controller wires events and
+  lifecycle only.
 
-## Performance Optimizations
+## Performance
 
-### Bun Runtime Benefits
+The design is intentionally lean rather than micro-optimized:
 
-- Fast startup time compared to Node.js
-- Built-in bundler and transpiler
-- Optimized package installation and resolution
-- Native TypeScript support
+- XState v5 handles all mode/threshold/defrost transitions declaratively.
+- Evaluation is event-driven (no polling loop); HA state reads go over REST and
+  are only made when needed.
+- DI and module registry keep startup wiring explicit and cheap.
+- Bun's native TypeScript execution removes any build step.
 
-### Application Optimizations
-
-- XState v5 for efficient state management
-- Dependency injection for loose coupling
-- Event-driven architecture for responsiveness
-- Caching strategies for Home Assistant API calls
-
-## Deployment
-
-### Build Process
-
-```bash
-bun run prod:build         # Build optimized bundle
-bun run prod:start         # Start production server
-```
-
-### Production Configuration
-
-- Environment-specific YAML configs
-- Secure token management via environment variables
-- Logging configuration for production monitoring
-- Health check endpoints for system monitoring
-
-## Development Best Practices
-
-- Run typecheck and lint everytime you finish a batch of code changes
-- Always use bun and bunx instead of npm and npx
-
-## Production Configuration and Secret Policy
+## Production configuration and secret policy
 
 Durable rules for this repository. They exist because production drifted from
 Git: the deployed server carried an active window (09:00-22:00) and enabled
@@ -280,7 +256,7 @@ to start the service lived in an untracked launcher script.
 
 ### Intended non-secret configuration lives in Git
 
-- Every *intended* non-secret production setting (active hours, enabled units,
+- Every _intended_ non-secret production setting (active hours, enabled units,
   thresholds, presets, alert enablement, chat destination, ...) must be
   reviewed, committed and pushed in the same change that intends it. See
   `config/hvac_config_prod.yaml`; its committed values are pinned by
@@ -310,6 +286,7 @@ to start the service lived in an untracked launcher script.
 
   Tracked templates with placeholder values live at
   `.hag_ha_token.env.example` and `.hag_telegram.env.example`.
+
 - Launchers, cron entries and logs must never contain credentials, and no secret
   value may be printed or copied off the server during a migration. Migrate a
   credential by transforming it server-side into the protected env file.
@@ -330,18 +307,30 @@ to start the service lived in an untracked launcher script.
 
 ### Production deployment surface
 
-| Purpose | Path |
-| --- | --- |
-| Checkout / working copy | `/home/jiri/apps/hag_ts` (server `jiri@192.168.0.119`) |
-| Launcher (tracked, secret-free) | `/home/jiri/apps/hag_ts/start_hag.sh`, started by the deployment's root `@reboot` cron entry |
-| Production config (tracked) | `/home/jiri/apps/hag_ts/config/hvac_config_prod.yaml` |
-| Bun runtime | `/home/jiri/.bun/bin/bun` |
-| Home Assistant token (0600, ignored) | `/home/jiri/.hag_ha_token.env` |
-| Telegram bot token (0600, ignored) | `/home/jiri/.hag_telegram.env` |
-| Service log (`tee`, truncated per start) | `/home/jiri/apps/hag_ts/log.log` |
+| Purpose                                  | Path                                                                                         |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Checkout / working copy                  | `/home/jiri/apps/hag_ts` (server `jiri@192.168.0.119`)                                       |
+| Launcher (tracked, secret-free)          | `/home/jiri/apps/hag_ts/start_hag.sh`, started by the deployment's root `@reboot` cron entry |
+| Production config (tracked)              | `/home/jiri/apps/hag_ts/config/hvac_config_prod.yaml`                                        |
+| Bun runtime                              | `/home/jiri/.bun/bin/bun`                                                                    |
+| Home Assistant token (0600, ignored)     | `/home/jiri/.hag_ha_token.env`                                                               |
+| Telegram bot token (0600, ignored)       | `/home/jiri/.hag_telegram.env`                                                               |
+| Service log (`tee`, truncated per start) | `/home/jiri/apps/hag_ts/log.log`                                                             |
 
 The launcher reads every path above from its environment defaults, so it can be
 pointed at a sandbox for rehearsal without editing it. The `@reboot` entry
 itself lives in the root user's crontab, which the deployment user cannot read:
 report that limitation rather than asserting an unverified cron.
 
+## Documentation drift
+
+- `CLAUDE.md` predates this file and contains stale claims (e.g. `prod:build`,
+  `client-xs.ts`, `scripts/call_service.ts`, `scripts/check_hvac_status.ts`,
+  Deno commands). This file supersedes it.
+- `scripts/README.md`, `tests/README.md` and `README.md` are also stale (Deno
+  paths/files that no longer exist, removed commands). Trust `package.json`, the
+  source tree, and this file.
+- `scripts/deploy-prod.sh` is legacy (it copies `deno.json` / `deno.lock`); the
+  real production launcher is `start_hag.sh`.
+- If you correct a stale claim elsewhere, keep the change focused and mention it
+  in your summary.
