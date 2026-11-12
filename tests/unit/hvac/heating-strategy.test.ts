@@ -51,6 +51,7 @@ const baseHvacOptions: HvacOptions = {
     startWeekday: 7,
     end: 22,
   },
+  sensorStalenessMs: 30 * 60 * 1000,
   evaluationCacheMs: 0,
 };
 

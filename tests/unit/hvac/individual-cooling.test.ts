@@ -202,6 +202,7 @@ const mockHvacOptions: HvacOptions = {
     startWeekday: 6,
     end: 23,
   },
+  sensorStalenessMs: 30 * 60 * 1000,
   evaluationCacheMs: 0,
 };
 

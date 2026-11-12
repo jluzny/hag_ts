@@ -26,9 +26,11 @@ import { LoggerService } from "../../../src/core/logging.ts";
 import {
   BASE_DATE,
   BEDROOM,
+  BEDROOM_SENSOR,
   DISABLED,
   FakeClock,
   LIVING_ROOM,
+  LIVING_ROOM_SENSOR,
   RecordingNotifier,
   makeOptions,
   makeSensorHealth,
@@ -373,5 +375,76 @@ describe("Issue 2 - reconnect reconciles the real device state with the schedule
     // still commanded off outside active hours, and the read-back confirms it.
     expect(controller.getStatus().lastReconcile!.stillNotOff).toEqual([]);
     expect(client.commandsFor(LIVING_ROOM, "climate.turn_off").length).toBe(1);
+  });
+});
+
+
+// ---------------------------------------------------------------------------
+// Room-sensor routing (H6): a room sensor is never classified as outdoor
+// ---------------------------------------------------------------------------
+
+describe("Room sensor ingestion routing", () => {
+  const roomOptions = (): Partial<HvacOptions> => {
+    const base = makeOptions();
+    const heating = { ...base.heating };
+    delete heating.defrost;
+    heating.roomLimits = {
+      enabled: true,
+      stopAtOrAbove: 21.3,
+      resumeAtOrBelow: 20.7,
+      minimumOffSeconds: 600,
+    };
+    return {
+      hvacEntities: [
+        {
+          entityId: LIVING_ROOM,
+          enabled: true,
+          defrost: false,
+          heatingTemperatureSensor: LIVING_ROOM_SENSOR,
+        },
+        {
+          entityId: BEDROOM,
+          enabled: true,
+          defrost: false,
+          heatingTemperatureSensor: BEDROOM_SENSOR,
+        },
+      ],
+      heating,
+    };
+  };
+
+  test("startup and reconnect read room sensors without overwriting the outdoor role", async () => {
+    const f = await start(roomOptions(), BASE_DATE, (client) => {
+      client.states.set(LIVING_ROOM_SENSOR, "22.5");
+      client.states.set(BEDROOM_SENSOR, "20.4");
+    });
+
+    // Room snapshot reached the state machine with calibrated readings.
+    const status = f.controller.getStatus();
+    expect(status.roomLimits?.enabled).toBe(true);
+    const living = status.roomLimits?.rooms.find(
+      (room) => room.entityId === LIVING_ROOM,
+    );
+    expect(living?.calibratedTemp).toBeCloseTo(22.5, 5);
+    expect(living?.inhibited).toBe(true);
+
+    // The outdoor sensor role still holds the outdoor reading, not a room.
+    expect(f.monitor.sensorState("outdoor").entityId).toBe(
+      "sensor.openweathermap_temperature",
+    );
+    expect(f.monitor.sensorState("outdoor").lastValidValue).toBe(7.0);
+
+    f.client.emitConnection(false);
+    f.client.emitConnection(true);
+    await waitUntil(
+      () => f.client.reads.filter((id) => id === LIVING_ROOM_SENSOR).length >= 2,
+    );
+    await f.machine.awaitPendingCommands();
+
+    expect(f.monitor.sensorState("outdoor").lastValidValue).toBe(7.0);
+    expect(
+      f.client.reads.includes(LIVING_ROOM_SENSOR) ||
+        f.client.reads.includes(BEDROOM_SENSOR),
+    ).toBe(true);
   });
 });

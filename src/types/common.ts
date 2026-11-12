@@ -151,6 +151,11 @@ export interface HVACContext {
    * reconnect (entity id -> reported state). Outgoing/observed intent only.
    */
   observedUnits?: Record<string, string>;
+  /**
+   * Compact per-room warm-limit state (source: room-limits tracker). Status
+   * observability only; the tracker remains the single source of truth.
+   */
+  roomLimits?: import("../hvac/room-limits.ts").RoomLimitSignalSummary;
 }
 
 /**
@@ -183,6 +188,8 @@ export interface HVACStatus {
   aiAnalysis?: string;
   /** Explicit degraded status, separate from the HVAC state (issue 2). */
   degraded?: import("../hvac/sensor-health.ts").DegradedStatus;
+  /** Per-room warm-limit state (opt-in heating feature). */
+  roomLimits?: import("../hvac/room-limits.ts").RoomLimitsStatus;
   /** Result of the last post-reconnect read-back, if any (issue 2). */
   lastReconcile?: {
     at: string;

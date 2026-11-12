@@ -22,6 +22,7 @@ import { SystemMode } from "../../../src/types/common.ts";
 import { LoggerService } from "../../../src/core/logging.ts";
 import { HomeAssistantClient } from "../../../src/home-assistant/client.ts";
 import { HassServiceCallImpl, HassStateImpl } from "../../../src/home-assistant/models.ts";
+import { RoomLimits, type RoomReadingSnapshot } from "../../../src/hvac/room-limits.ts";
 
 // ---------------------------------------------------------------------------
 // Deterministic fake clock (xstate actor `clock` option)
@@ -144,6 +145,27 @@ export class FakeHomeAssistantClient extends HomeAssistantClient {
    */
   deferGetState = false;
   private gates = new Map<string, () => void>();
+  /**
+   * When true, `climate.turn_off` acknowledgements block until
+   * `releaseOffAck()`; used to prove the cooldown timestamp is sampled after
+   * the acknowledgement, not before the batch.
+   */
+  deferOffAck = false;
+  private offGates: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
+  /** Per-entity state returned by `getState` (room sensors and units). */
+  private states = new Map<
+    string,
+    { state: string; reportedAt: Date; updatedAt: Date }
+  >();
+
+  /** Configure the state a subsequent `getState` must return. */
+  setState(entityId: string, state: string, reportedAt: Date = new Date()): void {
+    this.states.set(entityId, {
+      state,
+      reportedAt,
+      updatedAt: reportedAt,
+    });
+  }
 
   override async connect(): Promise<void> {}
   override async disconnect(): Promise<void> {}
@@ -174,7 +196,16 @@ export class FakeHomeAssistantClient extends HomeAssistantClient {
         );
       });
     }
-    return new HassStateImpl(entityId, "21.0", {}, new Date(), new Date());
+    const configured = this.states.get(entityId);
+    const at = configured?.reportedAt ?? new Date();
+    return new HassStateImpl(
+      entityId,
+      configured?.state ?? "21.0",
+      {},
+      at,
+      configured?.updatedAt ?? at,
+      at,
+    );
   }
 
   /** Unblock every deferred `getState` call and stop deferring further ones. */
@@ -183,6 +214,19 @@ export class FakeHomeAssistantClient extends HomeAssistantClient {
     const pending = [...this.gates.values()];
     this.gates.clear();
     for (const resolve of pending) resolve();
+  }
+
+  /** Unblock every deferred off acknowledgement and stop deferring further ones. */
+  releaseOffAck(): void {
+    this.deferOffAck = false;
+    const pending = [...this.offGates];
+    this.offGates = [];
+    for (const gate of pending) gate.resolve();
+  }
+
+  /** Number of `turn_off` acknowledgements currently blocked. */
+  pendingOffAcks(): number {
+    return this.offGates.length;
   }
 
   /** Number of `getState` calls currently blocked. */
@@ -239,6 +283,17 @@ export class FakeHomeAssistantClient extends HomeAssistantClient {
       "unknown";
     const serviceName = `${serviceCall.domain}.${serviceCall.service}`;
     this.attempts.push({ entityId, service: serviceName });
+    if (serviceName === "climate.turn_off" && this.deferOffAck) {
+      await new Promise<void>((resolve, reject) => {
+        this.offGates.push({ resolve, reject });
+        signal?.addEventListener(
+          "abort",
+          () => reject(new Error(`abandoned off ack for ${entityId}`)),
+          { once: true },
+        );
+      });
+      if (signal?.aborted) return;
+    }
     if (this.shouldFail(entityId, serviceName)) {
       throw new Error(`simulated HA failure for ${entityId}`);
     }
@@ -286,6 +341,9 @@ export class FakeHomeAssistantClient extends HomeAssistantClient {
 export const LIVING_ROOM = "climate.living_room_ac"; // enabled, defrost: true
 export const BEDROOM = "climate.bedroom_ac"; // enabled, defrost: false
 export const DISABLED = "climate.disabled_ac"; // disabled, defrost: true
+export const LIVING_ROOM_SENSOR = "sensor.living_room_temperature";
+export const BEDROOM_SENSOR = "sensor.bedroom_temperature";
+export const DISABLED_SENSOR = "sensor.disabled_temperature";
 
 export const DURATION_MS = 300 * 1000; // production durationSeconds
 export const PERIOD_MS = 7200 * 1000; // production periodSeconds
@@ -338,6 +396,11 @@ export class Harness {
   private readonly startMs: number;
   /** Issue 2: the shared sensor-health monitor, when one was injected. */
   readonly health?: SensorHealthMonitor;
+  /** Shared per-room tracker, so tests can read live delivery/fault status. */
+  readonly roomLimits: RoomLimits;
+  private readonly roomSensors = new Map<string, string>();
+  private readonly roomReadings = new Map<string, RoomReadingSnapshot>();
+  private roomReportTick = 0;
 
   constructor(
     options: HvacOptions = makeOptions(),
@@ -347,17 +410,32 @@ export class Harness {
        * timers (report timeout, daily reminder) advance with `harness.advance()`.
        */
       sensorHealth?: (clock: FakeClock) => SensorHealthMonitor;
+      /** Alert sink for room-limit notifications (defaults to silent). */
+      notifier?: Notifier;
     } = {},
   ) {
     this.startMs = Date.now(); // the caller pins the wall clock before construction
     this.health = deps.sensorHealth?.(this.clock);
+    for (const entity of options.hvacEntities) {
+      if (entity.enabled && entity.heatingTemperatureSensor) {
+        this.roomSensors.set(entity.entityId, entity.heatingTemperatureSensor);
+      }
+    }
+    const logger = new LoggerService("test.defrost");
+    this.roomLimits = new RoomLimits({
+      hvacOptions: options,
+      logger,
+      notifier: deps.notifier,
+    });
     const machine = createHVACMachine(
       options,
-      new LoggerService("test.defrost"),
+      logger,
       this.ha,
       undefined,
       undefined,
       this.health,
+      undefined,
+      this.roomLimits,
     );
     this.actor = createActor(machine as any, { clock: this.clock as any });
     this.actor.start();
@@ -393,6 +471,81 @@ export class Harness {
     observedUnits: Array<{ entityId: string; state: string }> = [],
   ): void {
     this.actor.send({ type: "HA_RECONNECTED", observedUnits } as never);
+  }
+
+  /** Live climate-unit mode observation (manual/device change). */
+  sendUnitMode(
+    entityId: string,
+    mode: string,
+    observedAt: number = Date.now(),
+  ): void {
+    this.actor.send({
+      type: "UNIT_MODE_OBSERVED",
+      entityId,
+      mode,
+      observedAt,
+    } as never);
+  }
+
+  /**
+   * Report one room sensor reading through the same atomic snapshot event the
+   * controller emits. The report timestamp always advances, even when the
+   * pinned wall clock does not.
+   */
+  reportRoom(entityId: string, value: number | string): void {
+    const sensorId = this.roomSensors.get(entityId);
+    if (!sensorId) {
+      throw new Error(`no room sensor configured for ${entityId}`);
+    }
+    this.roomReportTick += 1;
+    const reportedAt = new Date(Date.now() + this.roomReportTick);
+    this.ha.setState(sensorId, String(value), reportedAt);
+    this.roomReadings.set(entityId, {
+      entityId,
+      sensorId,
+      rawState: String(value),
+      reportedAt: reportedAt.getTime(),
+      hasReading: true,
+    });
+    this.actor.send({
+      type: "ROOM_READINGS",
+      readings: [...this.roomReadings.values()],
+    } as never);
+  }
+
+  /** Report several rooms in one atomic snapshot. */
+  reportRooms(values: Record<string, number | string>): void {
+    for (const [entityId, value] of Object.entries(values)) {
+      const sensorId = this.roomSensors.get(entityId);
+      if (!sensorId) {
+        throw new Error(`no room sensor configured for ${entityId}`);
+      }
+      this.roomReportTick += 1;
+      const reportedAt = new Date(Date.now() + this.roomReportTick);
+      this.ha.setState(sensorId, String(value), reportedAt);
+      this.roomReadings.set(entityId, {
+        entityId,
+        sensorId,
+        rawState: String(value),
+        reportedAt: reportedAt.getTime(),
+        hasReading: true,
+      });
+    }
+    this.actor.send({
+      type: "ROOM_READINGS",
+      readings: [...this.roomReadings.values()],
+    } as never);
+  }
+
+  /** Send an explicit room snapshot (faults, missing reads, evaluate:false). */
+  sendRoomReadings(
+    readings: RoomReadingSnapshot[],
+    evaluate = true,
+  ): void {
+    for (const reading of readings) {
+      this.roomReadings.set(reading.entityId, reading);
+    }
+    this.actor.send({ type: "ROOM_READINGS", readings, evaluate } as never);
   }
 
   /** Advance the virtual timer clock and the pinned wall clock together. */

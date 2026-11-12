@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeEach } from "vitest";
+import { describe, test, expect, beforeEach } from "bun:test";
 import { CyclingMonitor } from "../../../src/hvac/cycling-monitor";
 import { LoggerService } from "../../../src/core/logging";
 

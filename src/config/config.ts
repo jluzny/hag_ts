@@ -139,6 +139,52 @@ export const HeatingRuleSchema = z.object({
 });
 
 /**
+ * Optional per-room warm limits for automatic heating.
+ *
+ * Heating remains hall-master controlled: these limits stop a room HAG is
+ * driving when its own calibrated reading is at/above `stopAtOrAbove`, and
+ * allow it to rejoin an already-running hall cycle only after the reading is
+ * at/below `resumeAtOrBelow` and `minimumOffSeconds` has elapsed since the
+ * delivered room-limit stop. Disabled/omitted keeps legacy hall-only heating.
+ */
+export const RoomLimitsOptionsSchema = z
+  .object({
+    enabled: z.boolean().describe("Enable per-room warm limits"),
+    stopAtOrAbove: z
+      .number()
+      .min(-50)
+      .max(60)
+      .describe("Stop the room's managed heating at/above this calibrated °C"),
+    resumeAtOrBelow: z
+      .number()
+      .min(-50)
+      .max(60)
+      .describe("Release the warm latch at/below this calibrated °C"),
+    minimumOffSeconds: z
+      .number()
+      .int()
+      .min(0)
+      // 24h. A larger value would silently pin a room off for the whole day;
+      // this is a software tuning value, not a manufacturer constraint.
+      .max(86400)
+      .describe("Minimum wait after a delivered room-limit stop before restart"),
+    resumeStabilitySeconds: z
+      .number()
+      .int()
+      .min(0)
+      // 24h, matching the minimum-off bound.
+      .max(86400)
+      .optional()
+      .describe(
+        "Optional continuous-below-resume dwell before a warm latch may release. Default 0 preserves immediate release. The dwell starts at the local time a real valid reading at/below resumeAtOrBelow is ingested; it is not restarted by cached/unchanged reads, and it is reset by a newer valid reading above resume, a fault, invalid/unavailable data or a disconnect. Warm stops are never delayed by this value.",
+      ),
+  })
+  .refine((data) => data.resumeAtOrBelow < data.stopAtOrAbove, {
+    message: "resumeAtOrBelow must be lower than stopAtOrAbove",
+    path: ["resumeAtOrBelow"],
+  });
+
+/**
  * Heating configuration schema
  */
 export const HeatingOptionsSchema = z.object({
@@ -150,6 +196,9 @@ export const HeatingOptionsSchema = z.object({
   presetMode: z.string().describe("Heating preset mode"),
   temperatureThresholds: TemperatureThresholdsSchema,
   defrost: DefrostOptionsSchema.optional().describe("Defrost configuration"),
+  roomLimits: RoomLimitsOptionsSchema.optional().describe(
+    "Optional per-room warm limits for automatic heating",
+  ),
   rules: z
     .array(HeatingRuleSchema)
     .optional()
@@ -199,6 +248,21 @@ export const HvacEntitySchema = z.object({
     .optional()
     .describe(
       "Temperature correction in Celsius applied to heating target (-5.0 to +5.0)",
+    ),
+  heatingTemperatureSensor: z
+    .string()
+    .refine((val) => val.startsWith("sensor."), {
+      message: "Heating temperature sensor must be a sensor entity",
+    })
+    .optional()
+    .describe(
+      "Explicit room temperature sensor for room limits (required for every enabled unit when roomLimits is enabled; never derived from the entity name)",
+    ),
+  reportingMode: z
+    .enum(["heartbeat", "change_only"])
+    .optional()
+    .describe(
+      "Room sensor reporting semantics when room limits are enabled. heartbeat (default) requires a report within sensorHealth.reportTimeoutMs; change_only accepts a persisted valid numeric reading regardless of age, while unavailable, unknown, read failure and Home Assistant disconnect still fail closed for starts and latch release. Accepted limitation: a silent-but-available sensor whose measurement is frozen cannot be detected in this mode.",
     ),
 });
 
@@ -303,6 +367,12 @@ export const HvacOptionsSchema = z.object({
     .max(5000)
     .default(100)
     .describe("Cache duration for HVAC condition evaluations in milliseconds"),
+  offCommandDeduplication: z
+    .boolean()
+    .optional()
+    .describe(
+      "Skip redundant global climate.turn_off requests when the unit is reliably known to be off. Default false. Deduplication is based on a successful off acknowledgement, a fresh startup/reconnect snapshot, and live mode observations that clear the account on any non-off mode (unknown/unavailable stays owed). Failed or ambiguous off attempts remain pending and are never suppressed; defrost forced-cool/shutdown and manual override paths are unaffected.",
+    ),
   temperatureCalibration: TemperatureCalibrationSchema.optional().describe(
     "Temperature calibration offsets for sensors",
   ),
@@ -316,6 +386,22 @@ export const HvacOptionsSchema = z.object({
     ),
   sensorHealth: SensorHealthOptionsSchema,
   alerts: AlertOptionsSchema,
+}).superRefine((data, ctx) => {
+  // Enabled room limits need an explicit, verified sensor mapping per managed
+  // unit. A derived `sensor.<unit>_temperature` name is only a naming
+  // convention, so a missing mapping is a configuration error, never a guess.
+  if (!data.heating.roomLimits?.enabled) return;
+  data.hvacEntities.forEach((entity, index) => {
+    if (!entity.enabled) return;
+    if (!entity.heatingTemperatureSensor) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "An enabled HVAC entity requires heatingTemperatureSensor when heating.roomLimits is enabled",
+        path: ["hvacEntities", index, "heatingTemperatureSensor"],
+      });
+    }
+  });
 });
 
 /**
@@ -374,6 +460,7 @@ export type HassOptions = z.infer<typeof HassOptionsSchema>;
 export type TemperatureThresholds = z.infer<typeof TemperatureThresholdsSchema>;
 export type DefrostOptions = z.infer<typeof DefrostOptionsSchema>;
 export type HeatingOptions = z.infer<typeof HeatingOptionsSchema>;
+export type RoomLimitsOptions = z.infer<typeof RoomLimitsOptionsSchema>;
 export type CoolingOptions = z.infer<typeof CoolingOptionsSchema>;
 export type ActiveHours = z.infer<typeof ActiveHoursSchema>;
 export type HvacEntity = z.infer<typeof HvacEntitySchema>;

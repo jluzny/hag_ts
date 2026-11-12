@@ -56,6 +56,7 @@ interface ProdConfig {
   hassOptions: { token: string };
   hvacOptions: {
     activeHours: { start: number; startWeekday: number; end: number };
+    offCommandDeduplication?: boolean;
     alerts?: {
       telegram?: { enabled: boolean; botToken: string; chatId: string };
     };
@@ -65,6 +66,11 @@ interface ProdConfig {
       temperature: number;
       presetMode: string;
       temperatureThresholds: Record<string, number>;
+      roomLimits?: {
+        enabled?: boolean;
+        resumeAtOrBelow?: number;
+        resumeStabilitySeconds?: number;
+      };
     };
     cooling: {
       temperature: number;
@@ -129,6 +135,18 @@ describe("committed production config states the intended settings", () => {
     // No notification-debounce override in production: the approved 60 minute
     // code default applies.
     expect(parsed.hvacOptions.notificationGraceMinutes).toBeUndefined();
+
+    // Room literal warm limits are not activated until the room sensor
+    // identities and calibration are verified by read-only inspection.
+    const roomLimits = parsed.hvacOptions.heating.roomLimits;
+    expect(roomLimits === undefined || roomLimits.enabled === false).toBe(true);
+  });
+
+  test("the approved off-dedupe and resume-stability opt-ins are committed", () => {
+    expect(parsed.hvacOptions.offCommandDeduplication).toBe(true);
+    const roomLimits = parsed.hvacOptions.heating.roomLimits;
+    expect(roomLimits?.resumeAtOrBelow).toBe(21.2);
+    expect(roomLimits?.resumeStabilitySeconds).toBe(600);
   });
 
   test("the tracked production config contains no token-shaped literal", () => {
@@ -148,6 +166,10 @@ describe("the committed production config loads through the real ConfigLoader", 
 
     expect(settings.hassOptions.token).toBe(FAKE_HA_TOKEN);
     expect(settings.hvacOptions.activeHours?.end).toBe(22);
+    expect(settings.hvacOptions.offCommandDeduplication).toBe(true);
+    expect(
+      settings.hvacOptions.heating.roomLimits?.resumeStabilitySeconds,
+    ).toBe(600);
     expect(settings.hvacOptions.alerts?.telegram?.enabled).toBe(true);
     expect(settings.hvacOptions.alerts?.telegram?.botToken).toBe(
       FAKE_TELEGRAM_TOKEN,

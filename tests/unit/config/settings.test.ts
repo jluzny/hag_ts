@@ -110,6 +110,9 @@ describe("HvacOptionsSchema", () => {
     expect(result.hvacEntities.length).toBe(1);
     expect(result.heating.temperature).toBe(21.0);
     expect(result.cooling.temperature).toBe(24.0);
+    // Parsed-default contract: an omitted per-unit staleness window still
+    // parses to the approved 30-minute default.
+    expect(result.sensorStalenessMs).toBe(30 * 60 * 1000);
   });
 
   test("should reject invalid sensor entity IDs", () => {

@@ -26,6 +26,12 @@ import {
   type DegradedStatus,
   type SensorHealthState,
 } from "./sensor-health.ts";
+import {
+  RoomLimits,
+  type RoomLimitsStatus,
+  type RoomReadingSnapshot,
+} from "./room-limits.ts";
+import { selectNotifier } from "./notifier.ts";
 
 /**
  * Simplified HVAC events that can trigger state transitions
@@ -62,7 +68,32 @@ export type HVACEvent =
   | {
       type: "HA_RECONNECTED";
       observedUnits?: Array<{ entityId: string; state: string }>;
-    };
+    }
+  /**
+   * Live climate-unit mode observation. Used to clear an off-dedupe account
+   * when a manual/device change turns the unit back on; it never establishes a
+   * new `off` account. The receive clock (not HA's timestamp) is authoritative.
+   */
+  | {
+      type: "UNIT_MODE_OBSERVED";
+      entityId: string;
+      mode: string;
+      /** Ignored by the ledger; retained for test/event compatibility. */
+      observedAt?: number;
+    }
+  /**
+   * One atomic snapshot of the configured room sensors. `evaluate: false`
+   * records the readings without triggering control (startup/reconnect order).
+   */
+  | {
+      type: "ROOM_READINGS";
+      readings: RoomReadingSnapshot[];
+      evaluate?: boolean;
+      /** Unit modes observed in the same initialization snapshot, if any. */
+      observedUnits?: Record<string, string>;
+    }
+  /** One-shot supersession/cooldown/staleness reevaluation for room limits. */
+  | { type: "ROOM_LIMITS_TICK" };
 
 /**
  * State machine type definitions
@@ -790,6 +821,24 @@ const DEFROST_PERIOD_SEND_ID = "defrost-period";
 const OFF_COMMAND_MAX_ATTEMPTS = 3;
 /** Pause between fail-safe "off" attempts. */
 const OFF_COMMAND_RETRY_DELAY_MS = 100;
+/** Send id of the cancellable one-shot room-limit reevaluation timer. */
+const ROOM_LIMITS_SEND_ID = "room-limits-tick";
+/**
+ * Delay used when room limits have no pending deadline. It is intentionally
+ * far beyond any realistic run; the timer is replaced (and cancelled with the
+ * actor) by the next room event instead of polling.
+ */
+// Kept below the Node/Web timer ceiling (2^31-1 ms) so the runtime does not
+// clamp it to 1 ms and turn an idle timer into a polling loop.
+const ROOM_LIMITS_IDLE_DELAY_MS = 2_000_000_000;
+/** One-shot bounded retry for a global off batch that failed to deliver. */
+const OFF_RETRY_SEND_ID = "off-command-retry";
+const OFF_RETRY_DELAY_MS = 60_000;
+/**
+ * Maximum retry rounds after a failed global off. Each round is one serialized
+ * evaluation/batch; it never becomes an unbounded per-evaluation off storm.
+ */
+const OFF_RETRY_MAX_ROUNDS = 3;
 
 /**
  * Per-machine command serializer.
@@ -812,8 +861,29 @@ const OFF_COMMAND_RETRY_DELAY_MS = 100;
  */
 export class HvacCommandQueue {
   private tail: Promise<unknown> = Promise.resolve();
-  /** Batches enqueued and not finished yet (running and waiting). */
-  private outstanding = new Set<AbortController>();
+  /** Batches enqueued and not finished yet (running and waiting) with their kind. */
+  private outstanding = new Map<AbortController, "off" | "command">();
+
+  /** True when a command batch is still running or queued. */
+  hasOutstanding(): boolean {
+    return this.outstanding.size > 0;
+  }
+
+  /** Any in-flight non-off batch: its units may have changed state unacknowledged. */
+  hasOutstandingNonOff(): boolean {
+    for (const kind of this.outstanding.values()) {
+      if (kind !== "off") return true;
+    }
+    return false;
+  }
+
+  /** A global off batch is already in flight; do not duplicate it. */
+  hasOutstandingOff(): boolean {
+    for (const kind of this.outstanding.values()) {
+      if (kind === "off") return true;
+    }
+    return false;
+  }
 
   /**
    * Run `task` after every previously enqueued task has settled.
@@ -823,9 +893,13 @@ export class HvacCommandQueue {
    * abandoned before it even started — nothing is sent to the device in that
    * case.
    */
-  run<T>(task: (signal: AbortSignal) => Promise<T>, abandoned: T): Promise<T> {
+  run<T>(
+    task: (signal: AbortSignal) => Promise<T>,
+    abandoned: T,
+    kind: "off" | "command" = "command",
+  ): Promise<T> {
     const controller = new AbortController();
-    this.outstanding.add(controller);
+    this.outstanding.set(controller, kind);
 
     const entry = async (): Promise<T> => {
       if (controller.signal.aborted) return abandoned;
@@ -849,7 +923,7 @@ export class HvacCommandQueue {
    * not reach the device after them.
    */
   abandonOutstanding(): void {
-    for (const controller of [...this.outstanding]) {
+    for (const controller of [...this.outstanding.keys()]) {
       controller.abort();
     }
   }
@@ -888,6 +962,128 @@ export class OffCommandWitness {
     const out = this.offCommands;
     this.offCommands = [];
     return out;
+  }
+}
+
+/**
+ * Reliable per-unit off-command accounting for opt-in global deduplication.
+ *
+ * An entity is skipped by a global `turn_off` batch only when the latest
+ * reliable evidence says it is off and no off attempt is pending. Evidence is
+ * deliberately asymmetric:
+ *  - a successful off acknowledgement or a fresh startup/reconnect snapshot
+ *    saying `off` may *establish* the account;
+ *  - a live state observation may only *clear* the account on heat/cool, never
+ *    establish it, so a stale `off` event cannot hide a later manual heat;
+ *  - failed/abandoned/ambiguous attempts remain pending and are always retried.
+ */
+type OffDedupeMode = "heat" | "cool" | "off";
+
+interface OffDedupeRecord {
+  offAccounted: boolean;
+  pendingOff: boolean;
+  lastDeliveredMode?: OffDedupeMode;
+  lastDeliveredAt?: number;
+}
+
+class OffCommandLedger {
+  private readonly records = new Map<string, OffDedupeRecord>();
+
+  constructor(private readonly enabled: boolean) {}
+
+  private record(entityId: string): OffDedupeRecord {
+    let record = this.records.get(entityId);
+    if (!record) {
+      record = { offAccounted: false, pendingOff: false };
+      this.records.set(entityId, record);
+    }
+    return record;
+  }
+
+  /** Fresh startup/reconnect snapshot: a real observed mode, ordered by read. */
+  noteSnapshot(entityId: string, mode: string, _at: number): void {
+    if (!this.enabled) return;
+    const record = this.record(entityId);
+    if (mode === "off") {
+      record.offAccounted = true;
+      record.pendingOff = false;
+    } else if (
+      mode === "heat" ||
+      mode === "cool" ||
+      mode === "auto" ||
+      mode === "dry" ||
+      mode === "fan_only"
+    ) {
+      record.offAccounted = false;
+      record.pendingOff = false;
+    } else {
+      // unavailable/unknown/unrecognised: the unit state is not reliable, so a
+      // required off must not be deduped away.
+      record.offAccounted = false;
+      record.pendingOff = true;
+    }
+  }
+
+  /** A command mode reached the device (acknowledged), whatever settings followed. */
+  noteDelivered(entityId: string, mode: OffDedupeMode, at: number): void {
+    if (!this.enabled) return;
+    const record = this.record(entityId);
+    record.lastDeliveredMode = mode;
+    record.lastDeliveredAt = at;
+    record.pendingOff = false;
+    record.offAccounted = mode === "off";
+  }
+
+  /** Explicit failure after bounded retries: never account this as off. */
+  noteOffFailed(entityId: string): void {
+    if (!this.enabled) return;
+    const record = this.record(entityId);
+    record.offAccounted = false;
+    record.pendingOff = true;
+  }
+
+  /** Abandoned/timeout/superseded: outcome unknown, so the off is still required. */
+  noteAmbiguous(entityId: string): void {
+    if (!this.enabled) return;
+    const record = this.record(entityId);
+    record.offAccounted = false;
+    record.pendingOff = true;
+  }
+
+  /** Live observation may clear an off account on any non-off, never establish off. */
+  noteObserved(entityId: string, mode: string, at: number): void {
+    if (!this.enabled) return;
+    const record = this.record(entityId);
+    // Both delivery and observation ordering use the same local receive clock;
+    // HA timestamps are never mixed into this comparison.
+    if (record.lastDeliveredAt !== undefined && at < record.lastDeliveredAt) return;
+    if (mode === "off") {
+      // A live `off` event still never establishes an account.
+      return;
+    }
+    // PH2: any non-off mode clears an acknowledged off. Unknown/unavailable is
+    // uncertainty, not evidence of off: the required off stays pending.
+    if (mode === "unavailable" || mode === "unknown") {
+      record.offAccounted = false;
+      record.pendingOff = true;
+      return;
+    }
+    record.offAccounted = false;
+    // A non-snapshot non-off observation does not clear a pending failed retry.
+  }
+
+  /** Should this unit receive a global off right now? Unknown/pending = yes. */
+  shouldSendOff(entityId: string): boolean {
+    if (!this.enabled) return true;
+    const record = this.records.get(entityId);
+    if (!record) return true;
+    if (record.pendingOff) return true;
+    return !record.offAccounted;
+  }
+
+  /** Invalidate every unit whose in-flight command may have changed state. */
+  noteAllAmbiguous(entityIds: string[]): void {
+    for (const entityId of entityIds) this.noteAmbiguous(entityId);
   }
 }
 
@@ -977,6 +1173,9 @@ async function commandHvacEntities(
   // Truthful reconcile read-back (F4): records the off commands that were
   // actually issued and delivered.
   offCommandWitness?: OffCommandWitness,
+  // Truthful per-unit delivery result for global/defrost batches: only a
+  // successfully acknowledged command is recorded, with the mode it delivered.
+  deliveredModes?: Map<string, "cool" | "off">,
 ): Promise<string[]> {
   const runBatch = async (signal: AbortSignal): Promise<string[]> => {
     if (!haClient) {
@@ -1042,6 +1241,7 @@ async function commandHvacEntities(
         // Successful off command delivered to the client: recorded so the
         // post-reconnect read-back claims only what was issued (F4).
         if (mode === "off") offCommandWitness?.recordOff(entity.entityId);
+        deliveredModes?.set(entity.entityId, mode);
       } else {
         failedEntities.push(entity.entityId);
         logger.error("❌ Failed to command HVAC entity", lastError, {
@@ -1076,7 +1276,7 @@ async function commandHvacEntities(
 
   if (failSafeOff) queue?.abandonOutstanding();
   return queue
-    ? queue.run(runBatch, [])
+    ? queue.run(runBatch, [], failSafeOff ? "off" : "command")
     : runBatch(new AbortController().signal);
 }
 
@@ -1085,6 +1285,82 @@ async function commandHvacEntities(
  * which carries the optional per-unit `temperatureCorrection`).
  */
 type ConfiguredHvacEntity = HvacOptions["hvacEntities"][number];
+
+/**
+ * Send `off` to an explicit entity set inside an already-running command batch.
+ *
+ * Used by the room-limit reconciliation *inside* the heating batch (a nested
+ * `HvacCommandQueue.run` would deadlock) and by room-selection exclusions on
+ * that path. Bounded retries and the truthful witness match the fail-safe off
+ * path; a batch superseded by a newer fail-safe off stops before its next
+ * command and everything still unsent is reported as not delivered.
+ */
+async function sendOffBatch(
+  haClient: HomeAssistantClient | undefined,
+  logger: LoggerService,
+  entities: HvacEntity[],
+  signal: AbortSignal,
+  reason: string,
+  offCommandWitness?: OffCommandWitness,
+): Promise<string[]> {
+  const failed: string[] = [];
+  if (!haClient) return entities.map((entity) => entity.entityId);
+
+  for (const entity of entities) {
+    if (signal.aborted) {
+      failed.push(entity.entityId);
+      continue;
+    }
+    let delivered = false;
+    for (let attempt = 1; attempt <= OFF_COMMAND_MAX_ATTEMPTS && !delivered; attempt++) {
+      if (signal.aborted) break;
+      try {
+        await controlHVACEntity(
+          haClient,
+          entity.entityId,
+          "off",
+          undefined,
+          undefined,
+          logger,
+          signal,
+        );
+        if (signal.aborted) break;
+        delivered = true;
+      } catch (error) {
+        if (attempt < OFF_COMMAND_MAX_ATTEMPTS) {
+          logger.warning("⚠️ Retrying failed HVAC off command", {
+            entityId: entity.entityId,
+            attempt,
+            maxAttempts: OFF_COMMAND_MAX_ATTEMPTS,
+            reason,
+          });
+          await new Promise((resolve) =>
+            setTimeout(resolve, OFF_COMMAND_RETRY_DELAY_MS),
+          );
+        } else {
+          logger.error("❌ Failed to command HVAC entity off", error, {
+            entityId: entity.entityId,
+            attempts: OFF_COMMAND_MAX_ATTEMPTS,
+            reason,
+          });
+        }
+      }
+    }
+
+    if (delivered) {
+      offCommandWitness?.recordOff(entity.entityId);
+      logger.debug("✅ HVAC entity commanded", {
+        entityId: entity.entityId,
+        mode: "off",
+        reason,
+      });
+    } else {
+      failed.push(entity.entityId);
+    }
+  }
+
+  return failed;
+}
 
 /**
  * Units one heating evaluation selects (room selection).
@@ -1168,6 +1444,12 @@ export function createHVACMachine(
   // command batches settle, so `lastReconcile.commandedOff` names exactly the
   // units the machine commanded off — not a computed expectation.
   offCommandWitness?: OffCommandWitness,
+  // Per-room warm limits (opt-in). Shared with HVACStateMachine for status.
+  roomLimits: RoomLimits = new RoomLimits({
+    hvacOptions,
+    logger,
+    notifier: selectNotifier(hvacOptions.alerts, logger),
+  }),
 ) {
   /**
    * Room-selection ownership of the running heating cycle (issue 3), kept in
@@ -1184,6 +1466,294 @@ export function createHVACMachine(
    * with the process (no persistence layer).
    */
   const heatingOwnedEntities = new Set<string>();
+
+  /** Opt-in global off deduplication based on reliable mode evidence. */
+  const offLedger = new OffCommandLedger(
+    !!hvacOptions.offCommandDeduplication,
+  );
+
+  /** Enabled units still owed a global off according to the ledger. */
+  const anyEnabledUnitOwedOff = (): boolean =>
+    !!hvacOptions.offCommandDeduplication &&
+    hvacOptions.hvacEntities.some(
+      (entity) => entity.enabled && offLedger.shouldSendOff(entity.entityId),
+    );
+
+  /** Bounded rounds for the one-shot global-off retry timer. */
+  let offRetryRounds = 0;
+  const requestOffRetry = (
+    self: { send: (event: { type: string }) => void },
+    failedEntities: string[],
+  ): void => {
+    if (!hvacOptions.offCommandDeduplication) return;
+    if (failedEntities.length === 0) {
+      // A fully successful batch can still leave a unit owed: a live non-off
+      // observation may have re-armed a unit during the batch, or an in-flight
+      // command may target a unit outside this batch's original targets. The
+      // ledger, not the per-batch failure list, decides whether to drain.
+      if (!anyEnabledUnitOwedOff()) {
+        offRetryRounds = 0;
+        return;
+      }
+    } else if (offRetryRounds >= OFF_RETRY_MAX_ROUNDS) {
+      logger.warning(
+        "⚠️ Global off retry limit reached - no further automatic retry rounds",
+        { failedEntities, rounds: offRetryRounds },
+      );
+      return;
+    }
+    if (failedEntities.length > 0) offRetryRounds += 1;
+    self.send({ type: "OFF_RETRY_REQUEST" });
+  };
+
+  /**
+   * Monotonic decision epoch. Every global superseding decision (fail-safe off,
+   * defrost entry/abort/completion, manual mode change) advances it. An
+   * execution path captures the epoch before its first `await`/enqueue and
+   * refuses to send any command captured under an older epoch. This closes the
+   * race where heat computed before a newer off is enqueued only after it.
+   */
+  let commandEpoch = 0;
+  /**
+   * Per-room epochs. A newer wrong/unusable room reading (warm or faulted)
+   * invalidates an older heat/restart intent for that room only; it never
+   * abandons valid work for unrelated rooms.
+   */
+  const roomEpoch = new Map<string, number>();
+  const bumpRoomEpoch = (entityId: string): void => {
+    roomEpoch.set(entityId, (roomEpoch.get(entityId) ?? 0) + 1);
+  };
+
+  /** Room limits apply only to automatic heating, never to manual heat. */
+  const roomLimitsActive = (context: HVACContext): boolean =>
+    roomLimits.enabled &&
+    context.systemMode !== SystemMode.OFF &&
+    context.systemMode !== SystemMode.COOL_ONLY &&
+    !context.manualOverride;
+
+  /**
+   * Evidence of an active managed heating unit for the defrost gate: outgoing
+   * intent that HAG is still heating at least one unit. A heating state whose
+   * rooms are all suspended by their warm latches is not evidence.
+   */
+  const hasActiveManagedHeating = (): boolean =>
+    !roomLimits.enabled || heatingOwnedEntities.size > 0;
+
+  /**
+   * Record only units whose global/defrost command was actually acknowledged.
+   * Failed units keep their prior delivery state, pending room-stop retry and
+   * heating ownership (their protection is still needed); a delivered `cool`
+   * is not misreported as off.
+   */
+  const recordDeliveredGlobalModes = (
+    delivered: Map<string, "cool" | "off">,
+  ): void => {
+    for (const [entityId, mode] of delivered) {
+      heatingOwnedEntities.delete(entityId);
+      offLedger.noteDelivered(entityId, mode, Date.now());
+      if (mode === "off") roomLimits.noteExternalOff(entityId);
+      else roomLimits.noteExternalCool(entityId);
+    }
+  };
+
+  /**
+   * Stop every controlled room whose fresh calibrated reading is at/above the
+   * stop threshold. Deliberately independent of the outdoor start range: an
+   * overheating room is stopped even after the range exit.
+   */
+  const stopWarmRooms = async (
+    context: HVACContext,
+    signal: AbortSignal,
+  ): Promise<string[]> => {
+    if (!roomLimitsActive(context) || !haClient) return [];
+    const now = Date.now();
+    // Simplified ownership: every enabled unit is managed, including an
+    // observed running unit at startup/reconnect, whatever started it.
+    const targets = hvacOptions.hvacEntities.filter(
+      (entity) =>
+        entity.enabled && roomLimits.wantsStop(entity.entityId, now),
+    );
+    if (targets.length === 0) return [];
+
+    for (const entity of targets) {
+      bumpRoomEpoch(entity.entityId);
+      roomLimits.noteStopRequested(entity.entityId);
+    }
+    logger.info("🥵 [HVAC] Room warm limit - stopping managed heating", {
+      outdoorTemp: effectiveOutdoorTemp(context),
+      units: targets.map((entity) => entity.entityId),
+      stopAtOrAbove: roomLimits.stopAtOrAbove,
+      reason:
+        "fresh calibrated room reading is at/above the stop threshold; an overheating room is stopped even outside the outdoor start range",
+    });
+
+    const failed = await sendOffBatch(
+      haClient,
+      logger,
+      targets,
+      signal,
+      "room_limit_stop",
+      offCommandWitness,
+    );
+    // Delivery timestamps are sampled AFTER the acknowledgement, never before
+    // the batch: the cooldown must start when the unit actually accepted off.
+    const deliveredAt = Date.now();
+
+    for (const entity of targets) {
+      if (failed.includes(entity.entityId)) {
+        // Not delivered: ownership stays, the cooldown does not start, and the
+        // next relevant evaluation retries the stop.
+        roomLimits.noteOffFailed(entity.entityId);
+        offLedger.noteOffFailed(entity.entityId);
+      } else {
+        roomLimits.noteOffDelivered(entity.entityId, deliveredAt);
+        offLedger.noteDelivered(entity.entityId, "off", deliveredAt);
+        heatingOwnedEntities.delete(entity.entityId);
+      }
+    }
+
+    return failed;
+  };
+
+  /**
+   * Rooms allowed to rejoin an already-running hall cycle from the continuation
+   * path. Only a unit this feature stopped may rejoin there — a unit stopped by
+   * outdoor room selection is not given a new start by the continuation path.
+   */
+  const continuationRejoinAllowed = (entityId: string, now: number): boolean =>
+    roomLimits.wasRoomLimitStopped(entityId) &&
+    roomLimits.wantsHeat(entityId, now);
+
+  /**
+   * Heat targets for this decision. `allowContinuationRejoin` restricts the
+   * set to rooms released from a room-limit stop; the ordinary start path
+   * (`executeHeating`) starts any selected room with fresh eligible data.
+   */
+  const selectRoomHeatTargets = (
+    context: HVACContext,
+    options: { allowContinuationRejoin: boolean },
+  ): ConfiguredHvacEntity[] => {
+    const now = Date.now();
+    const outdoor = effectiveOutdoorTemp(context);
+    const selected = selectHeatingEntities(hvacOptions, {
+      ...context,
+      outdoorTemp: outdoor,
+    }).entities;
+
+    if (!roomLimitsActive(context)) return selected;
+
+    // Restart gate: room-limit restarts require a FRESH outdoor reading inside
+    // the start range. The retained outdoor fallback is deliberately not
+    // accepted for this new permission (legacy running-cycle policy untouched).
+    // A finite context value alone is insufficient: it may be retained after the
+    // outdoor sensor has already been declared degraded. The hall's own
+    // hysteresis band is not a gate here (the cycle is active).
+    if (
+      sensorHealth.isDegraded("outdoor") ||
+      !isFiniteNumber(context.outdoorTemp) ||
+      !hvacStrategy.isHeatingStartEligible(
+        context.outdoorTemp,
+        context.currentHour,
+        context.isWeekday,
+      )
+    ) {
+      return [];
+    }
+
+    return selected.filter((entity) =>
+      options.allowContinuationRejoin
+        ? continuationRejoinAllowed(entity.entityId, now)
+        : roomLimits.wantsHeat(entity.entityId, now),
+    );
+  };
+
+  /**
+   * Send heat to the decided targets inside a running batch.
+   *
+   * Re-checks the global decision epoch and this room's epoch before every
+   * command: a newer global off/defrost, or a newer warm/faulted reading for
+   * the room, drops that room's stale heat intent without touching unrelated
+   * work. Delivery is recorded only after a successful command.
+   */
+  const applyHeatTargets = async (
+    context: HVACContext,
+    targets: ConfiguredHvacEntity[],
+    signal: AbortSignal,
+    epoch: number,
+    roomEpochsAtDecision: Map<string, number>,
+  ): Promise<{
+    fullyDelivered: ConfiguredHvacEntity[];
+    modeDelivered: ConfiguredHvacEntity[];
+  }> => {
+    if (!haClient) return { fullyDelivered: [], modeDelivered: [] };
+    const presetMode =
+      context.manualOverride?.presetMode ?? hvacOptions.heating.presetMode;
+    const targetTemp =
+      context.manualOverride?.temperature ?? hvacOptions.heating.temperature;
+    const fullyDelivered: ConfiguredHvacEntity[] = [];
+    const modeDelivered: ConfiguredHvacEntity[] = [];
+    const stillValid = (entity: ConfiguredHvacEntity): boolean => {
+      if (signal.aborted || epoch !== commandEpoch) return false;
+      if (!roomLimitsActive(context)) return true;
+      if (
+        (roomEpoch.get(entity.entityId) ?? 0) !==
+        (roomEpochsAtDecision.get(entity.entityId) ?? 0)
+      ) {
+        return false;
+      }
+      return roomLimits.wantsHeat(entity.entityId, Date.now());
+    };
+
+    for (const entity of targets) {
+      if (!stillValid(entity)) continue;
+      try {
+        const entityTargetTemp =
+          targetTemp + (entity.temperatureCorrection ?? 0);
+        const outcome = await controlHVACEntity(
+          haClient,
+          entity.entityId,
+          "heat",
+          entityTargetTemp,
+          presetMode,
+          logger,
+          signal,
+          () => stillValid(entity),
+        );
+        if (outcome.modeDelivered) {
+          // The mode reached the device: keep protection ownership even if a
+          // later settings step failed or the decision was superseded, so a
+          // later correction can still stop the unit. Do not claim the full
+          // configured heat intent.
+          modeDelivered.push(entity);
+          heatingOwnedEntities.add(entity.entityId);
+          // Mode delivery (not just full settings) clears any off account: a
+          // fail-safe off must never be deduped away after the unit was
+          // actually switched to heat.
+          offLedger.noteDelivered(entity.entityId, "heat", Date.now());
+        }
+        if (outcome.settingsDelivered) {
+          fullyDelivered.push(entity);
+          if (roomLimits.enabled) roomLimits.noteHeatDelivered(entity.entityId);
+        }
+        if (outcome.modeDelivered) {
+          logger.debug("✅ Heating entity controlled", {
+            entityId: entity.entityId,
+            baseTemp: targetTemp,
+            correction: entity.temperatureCorrection ?? 0,
+            targetTemp: entityTargetTemp,
+            presetMode,
+            fullyDelivered: outcome.settingsDelivered,
+          });
+        }
+      } catch (error) {
+        logger.error("❌ Failed to control heating entity", error, {
+          entityId: entity.entityId,
+        });
+      }
+    }
+
+    return { fullyDelivered, modeDelivered };
+  };
 
   /**
    * Hall-sensor failure: the indoor reading is not trustworthy, so no indoor
@@ -1283,6 +1853,10 @@ export function createHVACMachine(
     for (const entity of excluded) {
       if (!failedEntities.includes(entity.entityId)) {
         heatingOwnedEntities.delete(entity.entityId);
+        offLedger.noteDelivered(entity.entityId, "off", Date.now());
+      } else {
+        // Unknown/failed fail-safe stop remains required; never dedupe it away.
+        offLedger.noteOffFailed(entity.entityId);
       }
     }
 
@@ -1302,6 +1876,17 @@ export function createHVACMachine(
         systemMode: hvacOptions.systemMode,
         manualOverride: undefined,
       } satisfies HVACContext,
+      on: {
+        UNIT_MODE_OBSERVED: {
+          actions: "observeUnitMode",
+        },
+        OFF_RETRY_REQUEST: {
+          actions: ["cancelOffRetry", "armOffRetry"],
+        },
+        OFF_RETRY_TICK: {
+          actions: "offRetryEvaluate",
+        },
+      },
       states: {
         idle: {
           entry: "init",
@@ -1333,6 +1918,24 @@ export function createHVACMachine(
             },
             UPDATE_CONDITIONS: {
               actions: ["updateConditions", "eventAutoEvaluate"],
+            },
+            ROOM_READINGS: {
+              actions: [
+                "updateRoomReadings",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+                "reconcileRoomLimitsIdle",
+                "roomLimitsEvaluate",
+              ],
+            },
+            ROOM_LIMITS_TICK: {
+              actions: [
+                "expireRoomLimits",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+                "reconcileRoomLimitsIdle",
+                "roomLimitsEvaluate",
+              ],
             },
             // Home Assistant came back: reconcile the observed unit states with
             // the current schedule (fresh clock), then evaluate normally.
@@ -1386,6 +1989,20 @@ export function createHVACMachine(
             UPDATE_CONDITIONS: {
               actions: "updateConditions",
             },
+            ROOM_READINGS: {
+              actions: [
+                "updateRoomReadings",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+              ],
+            },
+            ROOM_LIMITS_TICK: {
+              actions: [
+                "expireRoomLimits",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+              ],
+            },
             // Self-transition re-runs the always transitions with fresh context
             DEFROST_REEVALUATE: {
               target: "evaluating",
@@ -1422,7 +2039,11 @@ export function createHVACMachine(
               // issued, and only for excluded units HAG started.
               {
                 guard: "heatingContinues",
-                actions: ["reconcileRoomSelection", "logHeatingContinuation"],
+                actions: [
+                  "reconcileRoomSelection",
+                  "reconcileRoomLimitsContinuation",
+                  "logHeatingContinuation",
+                ],
               },
               {
                 target: "evaluating",
@@ -1434,6 +2055,22 @@ export function createHVACMachine(
             },
             UPDATE_CONDITIONS: {
               actions: ["updateConditions", "eventAutoEvaluate"],
+            },
+            ROOM_READINGS: {
+              actions: [
+                "updateRoomReadings",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+                "roomLimitsEvaluate",
+              ],
+            },
+            ROOM_LIMITS_TICK: {
+              actions: [
+                "expireRoomLimits",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+                "roomLimitsEvaluate",
+              ],
             },
             // Reconnected: re-read state is already in the event; reconcile on
             // the ordinary AUTO_EVALUATE path (continuation/cutoff semantics).
@@ -1455,6 +2092,22 @@ export function createHVACMachine(
             },
             UPDATE_CONDITIONS: {
               actions: ["updateConditions", "eventAutoEvaluate"],
+            },
+            // Room limits are heating-only: readings update the latch for a
+            // later heating cycle, but they never command cooling.
+            ROOM_READINGS: {
+              actions: [
+                "updateRoomReadings",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+              ],
+            },
+            ROOM_LIMITS_TICK: {
+              actions: [
+                "expireRoomLimits",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+              ],
             },
             HA_RECONNECTED: {
               target: "evaluating",
@@ -1490,6 +2143,22 @@ export function createHVACMachine(
             },
             UPDATE_CONDITIONS: {
               actions: ["updateConditions", "eventDefrostReevaluate"],
+            },
+            // Room-control heat/restart actions are suspended during defrost.
+            // Fresh readings still update the latch; no room command is sent.
+            ROOM_READINGS: {
+              actions: [
+                "updateRoomReadings",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+              ],
+            },
+            ROOM_LIMITS_TICK: {
+              actions: [
+                "expireRoomLimits",
+                "scheduleRoomLimitsTick",
+                "armRoomLimitsTick",
+              ],
             },
             // Reconnect during a defrost cycle: record what the units actually
             // report, then evaluate the cycle against the CURRENT schedule with
@@ -1603,6 +2272,121 @@ export function createHVACMachine(
           return { ...context, ...event.data };
         }),
 
+        updateRoomReadings: assign(({ context, event }) => {
+          if (event.type !== "ROOM_READINGS") return context;
+
+          const results = roomLimits.ingest(event.readings);
+          const now = Date.now();
+          for (const result of results) {
+            // A newer unusable (warm/faulted/latched) reading invalidates only
+            // this room's older heat intent; unrelated rooms keep their work.
+            if (
+              result.fault ||
+              result.warm ||
+              (roomLimits.enabled && !roomLimits.mayHeat(result.entityId, now))
+            ) {
+              bumpRoomEpoch(result.entityId);
+            }
+          }
+          // First completed snapshot of a fresh process starts the conservative
+          // minimum-off window once; reconnects do not reset it. A unit observed
+          // running in that same snapshot is exempt and claimed as managed.
+          // Claim observed mode ownership ONLY when this event carries a fresh
+          // initialization snapshot. Replaying `context.observedUnits` on an
+          // ordinary room/probe update would resurrect ownership after a real
+          // stop and create phantom defrost evidence.
+          const snapshotObserved: Record<string, string> =
+            (event as { observedUnits?: Record<string, string> }).observedUnits ??
+            {};
+          for (const [entityId, mode] of Object.entries(snapshotObserved)) {
+            roomLimits.noteObservedMode(entityId, mode);
+            offLedger.noteSnapshot(entityId, mode, now);
+            if (mode === "heat" || mode === "cool") {
+              heatingOwnedEntities.add(entityId);
+            }
+          }
+          roomLimits.initializeIfNeeded(snapshotObserved, now);
+          roomLimits.processNotifications(now);
+          const clock = new Date();
+
+          return {
+            ...context,
+            // A room-only event must still enforce schedule/mode gates against
+            // the current wall clock, not a stale context hour.
+            currentHour: clock.getHours(),
+            isWeekday: clock.getDay() >= 1 && clock.getDay() <= 5,
+            observedUnits: { ...(context.observedUnits ?? {}), ...snapshotObserved },
+            roomLimits: roomLimits.summary(),
+          } as HVACContext;
+        }),
+
+        expireRoomLimits: assign(({ context }) => {
+          const now = Date.now();
+          roomLimits.markStale(now);
+          roomLimits.processNotifications(now);
+          const clock = new Date();
+          return {
+            ...context,
+            currentHour: clock.getHours(),
+            isWeekday: clock.getDay() >= 1 && clock.getDay() <= 5,
+            roomLimits: roomLimits.summary(),
+          } as HVACContext;
+        }),
+
+        scheduleRoomLimitsTick: cancel(ROOM_LIMITS_SEND_ID),
+
+        /** Bounded one-shot retry for a failed global off batch. */
+        cancelOffRetry: cancel(OFF_RETRY_SEND_ID),
+        armOffRetry: sendTo(
+          ({ self }) => self,
+          { type: "OFF_RETRY_TICK" },
+          { id: OFF_RETRY_SEND_ID, delay: OFF_RETRY_DELAY_MS },
+        ),
+        offRetryEvaluate: ({ self }) => {
+          self.send({ type: "AUTO_EVALUATE" });
+        },
+
+        /**
+         * One-shot reevaluation at the next cooldown/staleness/notification
+         * deadline. A timer is permission to re-evaluate, not permission to
+         * start: every gate is rechecked with fresh wall time when it fires.
+         */
+        armRoomLimitsTick: sendTo(
+          ({ self }) => self,
+          { type: "ROOM_LIMITS_TICK" },
+          {
+            id: ROOM_LIMITS_SEND_ID,
+            delay: () => {
+              if (!roomLimits.enabled) return ROOM_LIMITS_IDLE_DELAY_MS;
+              const now = Date.now();
+              const next = roomLimits.nextWakeAt(now);
+              return next === undefined
+                ? ROOM_LIMITS_IDLE_DELAY_MS
+                : Math.max(0, next - now);
+            },
+          },
+        ),
+
+        /**
+         * Idle warm-stop reconciliation: an observed running unit (e.g. after a
+         * reconnect) is managed and stopped when its room is warm even though
+         * the hall requests no cycle. No restart is ever decided here.
+         */
+        reconcileRoomLimitsIdle: async ({ context, self }) => {
+          if (!roomLimitsActive(context) || !haClient) return;
+          const epoch = commandEpoch;
+          await commandQueue.run(async (signal) => {
+            if (signal.aborted || epoch !== commandEpoch) return;
+            const failed = await stopWarmRooms(context, signal);
+            if (failed.length > 0) self.send({ type: "ROOM_LIMITS_TICK" });
+          }, undefined);
+        },
+
+        roomLimitsEvaluate: ({ event, self }) => {
+          if (event.type === "ROOM_READINGS" && event.evaluate === false) return;
+          self.send({ type: "AUTO_EVALUATE" });
+        },
+
         eventAutoEvaluate: ({ context, self }) => {
           logger.debug("🎯 Starting HVAC auto-evaluate logic", {
             indoorTemp: context.indoorTemp,
@@ -1614,6 +2398,11 @@ export function createHVACMachine(
         },
 
         startDefrost: async () => {
+          // Supersede any pending heat decision before the forced-cool batch is
+          // enqueued. The warm latch and any prior room-limit cooldown are kept;
+          // a defrost off is not a room-limit stop.
+          commandEpoch++;
+          roomLimits.noteGlobalOff();
           hvacStrategy.startDefrost();
 
           // Legacy start_defrost: every enabled unit gets a mode command —
@@ -1621,6 +2410,7 @@ export function createHVACMachine(
           // (Off is issued through the existing climate.turn_off path, the same
           // service the rest of hag_ts uses for "off"; legacy set_hvac_mode
           // with value "off" is equivalent in Home Assistant.)
+          const deliveredModes = new Map<string, "cool" | "off">();
           const failedEntities = await commandHvacEntities(
             haClient,
             hvacOptions,
@@ -1631,6 +2421,7 @@ export function createHVACMachine(
             undefined,
             undefined,
             offCommandWitness,
+            deliveredModes,
           );
 
           logger.info(`❄️ [HVAC] Defrost cycle started`, {
@@ -1645,18 +2436,23 @@ export function createHVACMachine(
             failedEntities,
           });
 
-          // Nothing is heating any more: room-selection ownership is dropped so
-          // the ordinary reevaluation after the cycle never issues a stop for a
-          // unit this cycle already switched off.
-          heatingOwnedEntities.clear();
+          // Only acknowledged commands release protection ownership. A failed
+          // command keeps the unit owned; a delivered cool is recorded as cool.
+          recordDeliveredGlobalModes(deliveredModes);
+          for (const entityId of failedEntities) {
+            offLedger.noteAmbiguous(entityId);
+          }
         },
 
         completeDefrost: async ({ self }) => {
+          commandEpoch++;
+          roomLimits.noteGlobalOff();
           // 1. Record completion here (not at start): the next cycle's minimum
           //    interval is measured from completion, as in legacy stop_defrost.
           hvacStrategy.completeDefrost();
 
           // 2. Cycle-controlled enabled units are commanded off.
+          const deliveredModes = new Map<string, "cool" | "off">();
           const failedEntities = await commandHvacEntities(
             haClient,
             hvacOptions,
@@ -1667,6 +2463,7 @@ export function createHVACMachine(
             true,
             undefined,
             offCommandWitness,
+            deliveredModes,
           );
 
           logger.info(`✅ [HVAC] Defrost cycle completed`, {
@@ -1674,15 +2471,22 @@ export function createHVACMachine(
             note: "ordinary evaluation now decides whether heating resumes",
           });
 
-          // Every managed unit was commanded off: no heating ownership remains.
-          heatingOwnedEntities.clear();
+          // Only acknowledged offs release ownership; failed units stay owned
+          // so a later correction can still stop them.
+          recordDeliveredGlobalModes(deliveredModes);
+          for (const entityId of failedEntities) {
+            offLedger.noteAmbiguous(entityId);
+          }
+          requestOffRetry(self, failedEntities);
 
           // 3. Ordinary evaluation (with a freshly read wall clock) decides
           //    whether heat resumes — there is no unconditional return to heating.
           self.send({ type: "DEFROST_REEVALUATE" });
         },
 
-        abortDefrost: async ({ event }) => {
+        abortDefrost: async ({ event, self }) => {
+          commandEpoch++;
+          roomLimits.noteGlobalOff();
           // A cycle that ends early is still a cycle end (legacy invariant):
           // record it so the next cycle cannot start before the period elapses.
           hvacStrategy.abortDefrostCycle();
@@ -1696,7 +2500,8 @@ export function createHVACMachine(
             },
           );
 
-          await commandHvacEntities(
+          const deliveredModes = new Map<string, "cool" | "off">();
+          const failedEntities = await commandHvacEntities(
             haClient,
             hvacOptions,
             logger,
@@ -1706,10 +2511,15 @@ export function createHVACMachine(
             true,
             undefined,
             offCommandWitness,
+            deliveredModes,
           );
 
-          // Every managed unit was commanded off: no heating ownership remains.
-          heatingOwnedEntities.clear();
+          // Only acknowledged offs release ownership; failed units stay owned.
+          recordDeliveredGlobalModes(deliveredModes);
+          for (const entityId of failedEntities) {
+            offLedger.noteAmbiguous(entityId);
+          }
+          requestOffRetry(self, failedEntities);
         },
 
         cancelDefrostPeriod: cancel(DEFROST_PERIOD_SEND_ID),
@@ -1745,9 +2555,25 @@ export function createHVACMachine(
          * observed mode releases ownership. Nothing is claimed about command
          * success; the controller reads the units back after the reconcile.
          */
+        /**
+         * Live unit-mode observation: clear (never establish) the off account
+         * on a manual/device heat/cool change. Also keeps the room-limit
+         * observed mode fresh for reconnect/startup logic.
+         */
+        observeUnitMode: ({ event }) => {
+          if (event.type !== "UNIT_MODE_OBSERVED") return;
+          const unit = hvacOptions.hvacEntities.find(
+            (entity) => entity.enabled && entity.entityId === event.entityId,
+          );
+          if (!unit) return;
+          // PH1: delivery and live observations are ordered by the same local
+          // receive clock. HA's own timestamps may be skewed and are ignored.
+          offLedger.noteObserved(event.entityId, event.mode, Date.now());
+          roomLimits.noteObservedMode(event.entityId, event.mode);
+        },
+
         recordObservedUnits: assign(({ context, event }) => {
           if (event.type !== "HA_RECONNECTED") return context;
-
           const observed = event.observedUnits ?? [];
           const enabled = new Set(
             hvacOptions.hvacEntities
@@ -1757,9 +2583,21 @@ export function createHVACMachine(
 
           heatingOwnedEntities.clear();
           const observedModes: Record<string, string> = {};
+          const observedIds = new Set(
+            observed.map((unit: { entityId: string }) => unit.entityId),
+          );
+          for (const entityId of enabled) {
+            if (!observedIds.has(entityId)) {
+              // The reconnect snapshot could not read this unit: its state is
+              // unknown, so never dedupe a required off for it.
+              offLedger.noteAmbiguous(entityId);
+            }
+          }
           for (const unit of observed) {
             if (!enabled.has(unit.entityId)) continue;
             observedModes[unit.entityId] = unit.state;
+            roomLimits.noteObservedMode(unit.entityId, unit.state);
+            offLedger.noteSnapshot(unit.entityId, unit.state, Date.now());
             if (unit.state === "heat" || unit.state === "cool") {
               heatingOwnedEntities.add(unit.entityId);
             }
@@ -1794,6 +2632,57 @@ export function createHVACMachine(
           await stopExcludedHeatingUnits(context);
         },
 
+        /**
+         * Room limits on a continuation (hall cycle active but not
+         * start-eligible, e.g. hall in its hysteresis band or outdoor range
+         * exit). Warm managed rooms are still stopped even outside the outdoor
+         * start range; only a unit this feature stopped may rejoin here.
+         */
+        reconcileRoomLimitsContinuation: async ({ context, self }) => {
+          if (!roomLimitsActive(context) || !haClient) return;
+          const epoch = commandEpoch;
+          const roomEpochsAtDecision = new Map(
+            roomLimits.entityIds().map((id) => [id, roomEpoch.get(id) ?? 0]),
+          );
+          let roomStopFailed = false;
+          await commandQueue.run(async (signal) => {
+            if (signal.aborted) return;
+            const failed = await stopWarmRooms(context, signal);
+            roomStopFailed = failed.length > 0;
+            if (signal.aborted || epoch !== commandEpoch) return;
+            const rejoin = selectRoomHeatTargets(context, {
+              allowContinuationRejoin: true,
+            });
+            if (rejoin.length === 0) return;
+            logger.info("♻️ [HVAC] Room limit rejoin in the active hall cycle", {
+              units: rejoin.map((entity) => entity.entityId),
+              indoorTemp: context.indoorTemp,
+              outdoorTemp: context.outdoorTemp,
+              reason:
+                "fresh release reading at/below the resume threshold, cooldown elapsed, hall cycle already active",
+            });
+            const delivered = await applyHeatTargets(
+              context,
+              rejoin,
+              signal,
+              epoch,
+              roomEpochsAtDecision,
+            );
+            if (!signal.aborted && epoch === commandEpoch) {
+              // Same truthful claim as the ordinary start path: a room that was
+              // just rejoined is driven by this cycle and must be protected by
+              // room-selection exclusions/defrost evidence like any other.
+              for (const entity of delivered.fullyDelivered) {
+                heatingOwnedEntities.add(entity.entityId);
+              }
+              for (const entity of delivered.modeDelivered) {
+                heatingOwnedEntities.add(entity.entityId);
+              }
+            }
+          }, undefined);
+          if (roomStopFailed) self.send({ type: "ROOM_LIMITS_TICK" });
+        },
+
         // Continuation of a running heating cycle: deliberately no commands.
         // The units keep their existing targets/settings, so the cycle is not
         // held by rewriting them.
@@ -1808,14 +2697,16 @@ export function createHVACMachine(
         },
 
 
-        executeHeating: async ({ context }: { context: HVACContext }) => {
-          // Room selection (issue 3) is reconciled before the selected units are
-          // re-asserted: a unit the effective outdoor reading no longer selects
-          // is stopped on this same reevaluation.
-          await stopExcludedHeatingUnits(context);
+        executeHeating: async ({ context, self }: { context: HVACContext; self: any }) => {
+          // One decision epoch for the whole batch: a superseding off/defrost
+          // arriving during any await below invalidates every not-yet-sent heat.
+          const epoch = commandEpoch;
+          const roomEpochsAtDecision = new Map(
+            roomLimits.entityIds().map((id) => [id, roomEpoch.get(id) ?? 0]),
+          );
 
-          // Serialized: these commands must not overtake an earlier
-          // batch (e.g. a defrost abort's off commands) and are dropped when a
+          // Serialized: these commands must not overtake an earlier batch
+          // (e.g. a defrost abort's off commands) and are dropped when a
           // fail-safe off batch supersedes them.
           await commandQueue.run(async (signal) => {
             if (!haClient) {
@@ -1824,31 +2715,84 @@ export function createHVACMachine(
               );
               return;
             }
-            if (signal.aborted) {
+            if (signal.aborted || epoch !== commandEpoch) {
               logger.warning(
-                "⏹️ Heating command batch abandoned before it ran - superseded by a fail-safe batch",
+                "⏹️ Heating command batch abandoned before it ran - superseded by a newer decision",
               );
               return;
             }
 
-            const { entities: heatingEntities, matchedRule } =
-              selectHeatingEntities(hvacOptions, {
-                ...context,
-                // Room selection uses the effective outdoor value: a current
-                // reading, or the retained last-valid fallback while the
-                // outdoor sensor is failed.
-                outdoorTemp: effectiveOutdoorTemp(context),
-              });
+            const { matchedRule } = selectHeatingEntities(hvacOptions, {
+              ...context,
+              // Room selection uses the effective outdoor value: a current
+              // reading, or the retained last-valid fallback while the
+              // outdoor sensor is failed.
+              outdoorTemp: effectiveOutdoorTemp(context),
+            });
 
-            // Use manual override preset mode if available, otherwise use config default
-            const presetMode =
-              context.manualOverride?.presetMode ??
-              hvacOptions.heating.presetMode;
-            const targetTemp =
-              context.manualOverride?.temperature ??
-              hvacOptions.heating.temperature;
+            // Issue 3 exclusions run inside this same batch: a unit the
+            // effective outdoor reading no longer selects is stopped before any
+            // heat is (re)asserted, and there is no await/enqueue gap in which
+            // a newer global off could be overtaken.
+            const outdoorTemp = effectiveOutdoorTemp(context);
+            if (
+              isFiniteNumber(outdoorTemp) &&
+              outdoorTemp >=
+                hvacOptions.heating.temperatureThresholds.outdoorMin &&
+              outdoorTemp <=
+                hvacOptions.heating.temperatureThresholds.outdoorMax
+            ) {
+              const selectedIds = new Set(
+                selectHeatingEntities(hvacOptions, {
+                  ...context,
+                  outdoorTemp,
+                }).entities.map((entity) => entity.entityId),
+              );
+              const excluded = hvacOptions.hvacEntities.filter(
+                (entity) =>
+                  entity.enabled &&
+                  heatingOwnedEntities.has(entity.entityId) &&
+                  !selectedIds.has(entity.entityId),
+              );
+              if (excluded.length > 0) {
+                logger.info(
+                  "🚪 [HVAC] Room selection no longer selects running units - stopping them",
+                  { excludedUnits: excluded.map((entity) => entity.entityId) },
+                );
+                const failed = await sendOffBatch(
+                  haClient,
+                  logger,
+                  excluded,
+                  signal,
+                  "room_selection_exclusion",
+                  offCommandWitness,
+                );
+                for (const entity of excluded) {
+                  if (failed.includes(entity.entityId)) continue;
+                  heatingOwnedEntities.delete(entity.entityId);
+                  // An outdoor exclusion is not a room-limit stop: no cooldown
+                  // and no continuation rejoin permission.
+                  roomLimits.noteExternalOff(entity.entityId);
+                }
+              }
+            }
+            if (signal.aborted || epoch !== commandEpoch) return;
 
-            // Record state change for cycling monitoring
+            // H2: warm managed rooms are stopped independently of the outdoor
+            // start range and of the exclusion early-return above.
+            const roomStopFailed = await stopWarmRooms(context, signal);
+            if (roomStopFailed.length > 0) {
+              // Re-arm the one-shot tick for the failed stop's bounded retry.
+              self.send({ type: "ROOM_LIMITS_TICK" });
+            }
+            if (signal.aborted || epoch !== commandEpoch) return;
+
+            const heatingEntities = selectRoomHeatTargets(context, {
+              allowContinuationRejoin: false,
+            });
+
+            // Record state change for cycling monitoring (two recordings kept
+            // from the pre-existing production path).
             if (isFiniteNumber(context.indoorTemp)) {
               hvacStrategy.cyclingMonitor.recordStateChange(
                 "OFF",
@@ -1856,7 +2800,6 @@ export function createHVACMachine(
                 context.indoorTemp,
               );
             }
-
             if (isFiniteNumber(context.indoorTemp)) {
               hvacStrategy
                 .getCyclingMonitor()
@@ -1864,54 +2807,45 @@ export function createHVACMachine(
             }
 
             logger.info("🔥 Executing heating mode on entities", {
-              targetTemp,
-              presetMode,
+              targetTemp:
+                context.manualOverride?.temperature ??
+                hvacOptions.heating.temperature,
+              presetMode:
+                context.manualOverride?.presetMode ??
+                hvacOptions.heating.presetMode,
               totalEntities: heatingEntities.length,
               matchedRule: matchedRule
                 ? `rule-${hvacOptions.heating.rules?.indexOf(matchedRule)}`
                 : "fallback (all enabled)",
               isManualOverride: !!context.manualOverride,
+              roomLimits: roomLimits.enabled
+                ? roomLimitsActive(context)
+                  ? "enabled"
+                  : "bypassed (manual override / non-heating system mode)"
+                : "disabled",
               cyclingStatus:
                 "Heating cycle started - monitoring for rapid cycling",
             });
 
-            for (const entity of heatingEntities) {
-              if (signal.aborted) break;
-              try {
-                // Apply per-unit temperature correction if configured
-                const entityTargetTemp =
-                  targetTemp + (entity.temperatureCorrection ?? 0);
+            const delivered = await applyHeatTargets(
+              context,
+              heatingEntities,
+              signal,
+              epoch,
+              roomEpochsAtDecision,
+            );
 
-                await controlHVACEntity(
-                  haClient,
-                  entity.entityId,
-                  "heat",
-                  entityTargetTemp,
-                  presetMode,
-                  logger,
-                  signal,
-                );
-                logger.debug("✅ Heating entity controlled", {
-                  entityId: entity.entityId,
-                  baseTemp: targetTemp,
-                  correction: entity.temperatureCorrection ?? 0,
-                  targetTemp: entityTargetTemp,
-                  presetMode,
-                });
-              } catch (error) {
-                logger.error("❌ Failed to control heating entity", error, {
-                  entityId: entity.entityId,
-                });
-              }
-            }
-
-            if (!signal.aborted) {
+            if (!signal.aborted && epoch === commandEpoch) {
               // The cycle drives these units now — outgoing intent only, in
-              // memory. Units whose fail-safe stop was not delivered stay owned
-              // (the reconcile above only released the delivered ones), so a
-              // later evaluation retries the stop instead of silently leaving
-              // them heating.
-              for (const entity of heatingEntities) {
+              // memory. A unit whose full settings failed but whose mode heat
+              // was delivered is still claimed for protection. Units whose
+              // stop was not delivered stay owned, so a later evaluation
+              // retries it. Legacy configs keep claiming the selected set
+              // (unchanged behaviour).
+              const claimed = roomLimits.enabled
+                ? [...delivered.fullyDelivered, ...delivered.modeDelivered]
+                : heatingEntities;
+              for (const entity of claimed) {
                 heatingOwnedEntities.add(entity.entityId);
               }
             }
@@ -2052,7 +2986,7 @@ export function createHVACMachine(
                     );
                   } else {
                     // Room is warm enough to warrant cooling
-                    await controlHVACEntity(
+                    const outcome = await controlHVACEntity(
                       haClient,
                       entity.entityId,
                       "cool",
@@ -2061,6 +2995,9 @@ export function createHVACMachine(
                       logger,
                       signal,
                     );
+                    if (outcome.modeDelivered) {
+                      offLedger.noteDelivered(entity.entityId, "cool", Date.now());
+                    }
                     logger.info("❄️ Unit turned ON for cooling", {
                       entityId: entity.entityId,
                       roomTemp,
@@ -2072,7 +3009,7 @@ export function createHVACMachine(
                   }
                 } else {
                   // System-wide: no cooling needed — turn off any running units
-                  await controlHVACEntity(
+                  const outcome = await controlHVACEntity(
                     haClient,
                     entity.entityId,
                     "off",
@@ -2081,6 +3018,9 @@ export function createHVACMachine(
                     logger,
                     signal,
                   );
+                  if (outcome.modeDelivered) {
+                    offLedger.noteDelivered(entity.entityId, "off", Date.now());
+                  }
                   logger.info("🔴 Unit turned OFF - system cooling not needed", {
                     entityId: entity.entityId,
                     systemIndoorTemp,
@@ -2100,7 +3040,7 @@ export function createHVACMachine(
             }
           }, undefined),
 
-        turnOff: async () => {
+        turnOff: async ({ self }) => {
           if (!haClient) {
             logger.warning(
               "⚠️ No Home Assistant client available for turn off control",
@@ -2108,18 +3048,62 @@ export function createHVACMachine(
             return;
           }
 
+          // A global off supersedes every not-yet-sent heat decision. It is not
+          // a room-limit stop: no cooldown starts, the latch is kept.
+          commandEpoch++;
+          roomLimits.noteGlobalOff();
+
           const enabledEntities = hvacOptions.hvacEntities.filter(
             (e) => e.enabled,
           );
 
+          // A global off is already in flight: it already covers every unit
+          // that was not reliably off when it started. Do not enqueue a
+          // duplicate; its eventual acknowledgement/failure updates the ledger.
+          if (
+            hvacOptions.offCommandDeduplication &&
+            commandQueue.hasOutstandingOff()
+          ) {
+            logger.debug(
+              "⏭️ Global off already in flight - duplicate off batch suppressed",
+            );
+            return;
+          }
+
+          // A fail-safe off supersedes every in-flight non-off batch. Those
+          // units may have received a mode that was never acknowledged, so they
+          // are ambiguous and must not be deduped away on this pass.
+          if (commandQueue.hasOutstandingNonOff()) {
+            offLedger.noteAllAmbiguous(
+              enabledEntities.map((entity) => entity.entityId),
+            );
+          }
+
+          const targets = enabledEntities.filter(
+            (entity) =>
+              !hvacOptions.offCommandDeduplication ||
+              offLedger.shouldSendOff(entity.entityId),
+          );
+          const skipped = enabledEntities.length - targets.length;
+
           logger.info("🔴 Turning off enabled HVAC entities", {
             totalEntities: hvacOptions.hvacEntities.length,
             enabledEntities: enabledEntities.length,
+            commandedEntities: targets.length,
+            skippedAlreadyOff: skipped,
             reason: "Turning off conditions met",
             cyclingStatus: "Heating cycle ended - monitoring for rapid cycling",
           });
 
-          await commandHvacEntities(
+          if (targets.length === 0) {
+            // Nothing reliably needs an off; the decision epoch/supersession
+            // above is still applied and no redundant service call is sent.
+            requestOffRetry(self, []);
+            return;
+          }
+
+          const deliveredModes = new Map<string, "cool" | "off">();
+          const failedEntities = await commandHvacEntities(
             haClient,
             hvacOptions,
             logger,
@@ -2127,13 +3111,22 @@ export function createHVACMachine(
             "turn_off",
             commandQueue,
             true,
-            undefined,
+            targets,
             offCommandWitness,
+            deliveredModes,
           );
 
-          // Every managed unit was commanded off: no heating ownership remains,
-          // so the next heating cycle's room selection starts from scratch.
-          heatingOwnedEntities.clear();
+          // Only acknowledged offs release ownership. A failed off leaves the
+          // unit possibly heating, so it stays owned and its ledger entry stays
+          // pending for a later retry.
+          recordDeliveredGlobalModes(deliveredModes);
+          for (const entityId of failedEntities) {
+            offLedger.noteOffFailed(entityId);
+          }
+          // Prompt, bounded serialized drain: do not wait for an unrelated
+          // 30-minute sensor event. The one-shot evaluation re-checks every
+          // gate; only still-owed offs are commanded.
+          requestOffRetry(self, failedEntities);
         },
       },
       guards: {
@@ -2249,6 +3242,20 @@ export function createHVACMachine(
         /** Defrost entry from an off/idle evaluation (legacy: Off requires heating demand). */
         shouldAutoDefrost: ({ context }) => {
           if (context.systemMode !== SystemMode.AUTO) return false;
+          // Room-limit mode: suspended room demand alone is not evidence of an
+          // active managed heating unit, so it must not enter the forced-cool
+          // defrost cycle. Configs without limits keep legacy behaviour.
+          if (!hasActiveManagedHeating()) {
+            logger.debug(
+              "🔍 Auto defrost guard - no active managed heating unit",
+              {
+                roomLimits: "enabled",
+                reason:
+                  "all managed rooms are limited off; a demand-only defrost is not started",
+              },
+            );
+            return false;
+          }
           if (!isFiniteNumber(context.indoorTemp)) {
             return false;
           }
@@ -2299,6 +3306,20 @@ export function createHVACMachine(
             context.systemMode === SystemMode.COOL_ONLY ||
             context.systemMode === SystemMode.OFF
           ) {
+            return false;
+          }
+          // Room-limit mode: only evidence of an active managed heating unit
+          // may enter defrost; a hall cycle whose rooms are all suspended is
+          // not evidence.
+          if (!hasActiveManagedHeating()) {
+            logger.debug(
+              "🔍 Defrost guard - no active managed heating unit",
+              {
+                roomLimits: "enabled",
+                reason:
+                  "all managed rooms are limited off; scheduled defrost is not started",
+              },
+            );
             return false;
           }
           if (!isFiniteNumber(context.indoorTemp)) {
@@ -2462,6 +3483,17 @@ export function createHVACMachine(
 }
 
 /**
+ * Outcome of one `controlHVACEntity` call. A mode command can be delivered even
+ * when a later settings command fails or the decision is superseded; callers
+ * must claim protection ownership for that unit without pretending the full
+ * configured settings were confirmed.
+ */
+interface HVACControlOutcome {
+  modeDelivered: boolean;
+  settingsDelivered: boolean;
+}
+
+/**
  * Generic HVAC entity control helper using the new generic controlEntity method
  */
 async function controlHVACEntity(
@@ -2474,55 +3506,122 @@ async function controlHVACEntity(
   // Batch signal: when the batch that requested this command was abandoned
   // (superseded by a fail-safe batch), nothing further may reach the device.
   signal?: AbortSignal,
-): Promise<void> {
-  if (!haClient) return;
-  if (signal?.aborted) {
+  // Re-checked before every awaited service step: a newer warm/faulted room
+  // decision must not let stale temperature/preset follow-up calls through
+  // after the mode command already awaited.
+  stillValid?: () => boolean,
+): Promise<HVACControlOutcome> {
+  if (!haClient) return { modeDelivered: false, settingsDelivered: false };
+  const valid = (): boolean =>
+    !signal?.aborted && (stillValid ? stillValid() : true);
+  if (!valid()) {
     logger?.debug("⏭️ HVAC entity control skipped - batch abandoned", {
       entityId,
       mode,
     });
-    return;
+    return { modeDelivered: false, settingsDelivered: false };
   }
 
   if (mode === "off") {
     // Turn off entity - turn_off service doesn't need additional parameters
     // Import HassServiceCallImpl dynamically to avoid circular dependency
     const { HassServiceCallImpl } = await import("../home-assistant/models.ts");
+    if (!valid()) return { modeDelivered: false, settingsDelivered: false };
     const offCall = HassServiceCallImpl.climate("turn_off", entityId, {});
     await haClient.callService(offCall, signal);
-  } else {
-    // Set HVAC mode (heat, cool, etc.)
-    await haClient.controlEntity(
+    logger?.debug("🎯 HVAC entity control completed", {
       entityId,
-      "climate",
-      "set_hvac_mode",
-      { type: "state", key: "hvac_mode" },
       mode,
-      signal,
-    );
+    });
+    return { modeDelivered: true, settingsDelivered: true };
+  }
 
-    // Set temperature if provided
-    if (targetTemp !== undefined) {
-      await haClient.controlEntity(
-        entityId,
-        "climate",
-        "set_temperature",
-        { type: "attribute", key: "temperature" },
-        targetTemp,
-        signal,
+  // Set HVAC mode (heat, cool, etc.)
+  await haClient.controlEntity(
+    entityId,
+    "climate",
+    "set_hvac_mode",
+    { type: "state", key: "hvac_mode" },
+    mode,
+    signal,
+  );
+  let settingsDelivered = true;
+
+  // Set temperature if provided
+  if (targetTemp !== undefined) {
+    if (!valid()) {
+      settingsDelivered = false;
+      logger?.debug(
+        "⏹️ HVAC temperature step skipped - decision superseded after mode delivery",
+        { entityId, mode },
       );
+    } else {
+      try {
+        await haClient.controlEntity(
+          entityId,
+          "climate",
+          "set_temperature",
+          { type: "attribute", key: "temperature" },
+          targetTemp,
+          signal,
+        );
+      } catch (error) {
+        settingsDelivered = false;
+        if (signal?.aborted) {
+          logger?.debug(
+            "⏹️ HVAC temperature step abandoned after mode delivery",
+            { entityId, mode },
+          );
+        } else {
+          logger?.warning(
+            "⚠️ HVAC mode delivered but temperature step failed - unit remains owned for protection",
+            {
+              entityId,
+              mode,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          );
+        }
+      }
     }
+  }
 
-    // Set preset mode if provided
-    if (presetMode) {
-      await haClient.controlEntity(
-        entityId,
-        "climate",
-        "set_preset_mode",
-        { type: "attribute", key: "preset_mode" },
-        presetMode,
-        signal,
+  // Set preset mode if provided
+  if (presetMode) {
+    if (!valid()) {
+      settingsDelivered = false;
+      logger?.debug(
+        "⏹️ HVAC preset step skipped - decision superseded after mode delivery",
+        { entityId, mode },
       );
+    } else {
+      try {
+        await haClient.controlEntity(
+          entityId,
+          "climate",
+          "set_preset_mode",
+          { type: "attribute", key: "preset_mode" },
+          presetMode,
+          signal,
+        );
+      } catch (error) {
+        settingsDelivered = false;
+        if (signal?.aborted) {
+          logger?.debug(
+            "⏹️ HVAC preset step abandoned after mode delivery",
+            { entityId, mode },
+          );
+        } else {
+          logger?.warning(
+            "⚠️ HVAC mode delivered but preset step failed - unit remains owned for protection",
+            {
+              entityId,
+              mode,
+              error: error instanceof Error ? error.message : String(error),
+            },
+          );
+        }
+      }
     }
   }
 
@@ -2531,7 +3630,9 @@ async function controlHVACEntity(
     mode,
     temperature: targetTemp,
     presetMode,
+    settingsDelivered,
   });
+  return { modeDelivered: true, settingsDelivered };
 }
 
 /**
@@ -2566,6 +3667,8 @@ export class HVACStateMachine {
    * truthfully names the units that were commanded off.
    */
   private offCommandWitness = new OffCommandWitness();
+  /** Per-room warm-limit state (opt-in; shared with the controller/status). */
+  private roomLimits: RoomLimits;
 
   constructor(
     hvacOptions?: HvacOptions,
@@ -2594,6 +3697,11 @@ export class HVACStateMachine {
             : undefined,
         logger: this.logger,
       });
+    this.roomLimits = new RoomLimits({
+      hvacOptions: hvacOptions!,
+      logger: this.logger,
+      notifier: selectNotifier(hvacOptions!.alerts, this.logger),
+    });
     this.machine = createHVACMachine(
       hvacOptions!,
       this.logger,
@@ -2602,7 +3710,13 @@ export class HVACStateMachine {
       this.strategy,
       this.sensorHealth,
       this.offCommandWitness,
+      this.roomLimits,
     );
+  }
+
+  /** Shared per-room warm-limit state (opt-in heating feature). */
+  getRoomLimits(): RoomLimits {
+    return this.roomLimits;
   }
 
   /** Shared hall/outdoor failure detection state (issue 2). */
@@ -2861,10 +3975,12 @@ export class HVACStateMachine {
     systemMode: SystemMode;
     degraded: DegradedStatus;
     sensorHealth: SensorHealthState[];
+    roomLimits: RoomLimitsStatus;
   } {
     const currentState = this.getCurrentState();
     const context = this.getContext();
     const health = this.sensorHealth.status();
+    const bypassed = !!context.manualOverride;
 
     return {
       currentState,
@@ -2880,6 +3996,7 @@ export class HVACStateMachine {
       // be `heating`/`idle`/`evaluating` while a sensor fault is active.
       degraded: health,
       sensorHealth: health.sensors,
+      roomLimits: this.roomLimits.status(bypassed),
     };
   }
 }

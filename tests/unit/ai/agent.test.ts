@@ -162,6 +162,7 @@ const mockHvacOptions: HvacOptions = {
       outdoorMax: 45.0,
     },
   },
+  sensorStalenessMs: 30 * 60 * 1000,
   evaluationCacheMs: 0,
 };
 

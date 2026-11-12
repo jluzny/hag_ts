@@ -33,6 +33,13 @@ hvacOptions:
       indoorMax: 21.8
       outdoorMin: -5.0
       outdoorMax: 15.0
+    # Opt-in room limits are exercised by inline test fixtures; the tracked
+    # unit-test config stays on legacy hall-only behaviour.
+    roomLimits:
+      enabled: false
+      stopAtOrAbove: 21.3
+      resumeAtOrBelow: 20.7
+      minimumOffSeconds: 600
 
   cooling:
     temperature: 24.3

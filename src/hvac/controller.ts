@@ -14,6 +14,7 @@ import { HVACOperationError, StateError } from "../core/exceptions.ts";
 import { AppEvent, EventBus } from "../core/event-system.ts";
 import { HVACStateMachine } from "./state-machine.ts";
 import { SensorHealthMonitor, type SensorRole } from "./sensor-health.ts";
+import type { RoomReadingSnapshot } from "./room-limits.ts";
 import { HVACContext } from "../types/common.ts";
 
 /**
@@ -43,6 +44,19 @@ export class HVACController {
   private connectionWasLost = false;
   /** Read-back result of the last post-reconnect reconcile. */
   private lastReconcile?: HVACStatus["lastReconcile"];
+  /**
+   * Latest room-sensor snapshot per managed room. Kept in the controller so
+   * every dispatch is an atomic full snapshot and a failed read never invents
+   * freshness.
+   */
+  private roomReadings = new Map<string, RoomReadingSnapshot>();
+  /** One-shot room freshness/recovery probe timer (not a polling loop). */
+  private roomProbeTimer?: ReturnType<typeof setTimeout>;
+  /** Bumped by every newer room event/reconnect; late probe results are dropped. */
+  private roomProbeGeneration = 0;
+  /** Coalesces concurrent one-shot probes for the same (shared) sensor id. */
+  private roomProbeInFlight = new Set<string>();
+  private roomProbeRunning = false;
 
   constructor(
     hvacOptions?: HvacOptions,
@@ -131,6 +145,11 @@ export class HVACController {
       // Step 2: Start HVAC state machine
       this.logger.info("⚙️ Step 2: Starting HVAC state machine");
       this.stateMachine.start();
+      // Freshness/recovery probes are controller-owned (bounded read-only
+      // one-shots); internal staleness ticks must not pre-empt them.
+      if (this.hvacOptions.heating.roomLimits?.enabled) {
+        this.stateMachine.getRoomLimits().useControllerProbes();
+      }
       this.logger.info("✅ Step 2 completed: HVAC state machine started");
 
       // Connection loss/recovery: alert, retry (client-side) and reconcile.
@@ -160,6 +179,12 @@ export class HVACController {
    * Stop the HVAC controller
    */
   async stop(): Promise<void> {
+    // Cancel the one-shot probe timer and abort every lifecycle-scoped read
+    // before the early return: a failed start (not yet `running`) may still
+    // have an in-flight startup probe whose `finally` would re-arm a timer.
+    this.clearRoomProbeTimer();
+    this.roomProbeGeneration += 1;
+    this.abortController?.abort();
     if (!this.running) {
       this.logger.warning("⚠️ HVAC controller not running");
       return;
@@ -168,9 +193,7 @@ export class HVACController {
     this.logger.info("🛑 Stopping HVAC controller");
 
     // Stop event monitoring
-    if (this.abortController) {
-      this.abortController.abort();
-    }
+    this.abortController?.abort();
 
     // Stop observing connection transitions and cancel fault/reminder timers.
     this.haClient.removeConnectionStateChangeHandler(
@@ -217,6 +240,7 @@ export class HVACController {
     if (!connected) {
       this.connectionWasLost = true;
       this.sensorHealth.noteHaDisconnected();
+      this.stateMachine.getRoomLimits().noteConnectionLost();
       this.logger.warning(
         "⚠️ Home Assistant unreachable - commands cannot be confirmed and the schedule cutoff is not guaranteed",
       );
@@ -226,6 +250,7 @@ export class HVACController {
     if (!this.connectionWasLost) return; // initial connect: startup path covers it
     this.connectionWasLost = false;
     this.sensorHealth.noteHaConnected();
+    this.stateMachine.getRoomLimits().noteConnectionRestored();
     void this.reconcileAfterReconnect();
   };
 
@@ -238,6 +263,10 @@ export class HVACController {
    */
   private async reconcileAfterReconnect(): Promise<void> {
     const enabled = this.hvacOptions.hvacEntities.filter((e) => e.enabled);
+    // Reconnect supersedes any outstanding room probe: a result that started
+    // before this read must not be applied after the newer reconnect snapshot.
+    this.roomProbeGeneration += 1;
+    this.clearRoomProbeTimer();
 
     try {
       this.logger.info("🔄 Reconciling after Home Assistant reconnect", {
@@ -245,23 +274,38 @@ export class HVACController {
       });
 
       // 1. Actual sensor state (freshness evidence per report timestamp).
+      //    Routing is explicit: a room sensor is never classified as outdoor.
       for (const sensorId of this.getSensors()) {
-        const role: SensorRole =
-          sensorId === this.hvacOptions.tempSensor ? "hall" : "outdoor";
         try {
           const state = await this.haClient.getState(sensorId);
-          this.sensorHealth.report(role, {
-            entityId: sensorId,
-            rawState: state.state,
-            reportedAt: state.lastReported ?? state.lastUpdated,
-          });
+          for (const role of this.rolesForSensor(sensorId)) {
+            this.sensorHealth.report(role, {
+              entityId: sensorId,
+              rawState: state.state,
+              reportedAt: state.lastReported ?? state.lastUpdated,
+            });
+          }
+          for (const roomEntityId of this.roomEntitiesForSensor(sensorId)) {
+            this.recordRoomReading(roomEntityId, sensorId, {
+              state: state.state,
+              lastReported: state.lastReported,
+              lastUpdated: state.lastUpdated,
+            });
+          }
         } catch (error) {
+          for (const roomEntityId of this.roomEntitiesForSensor(sensorId)) {
+            this.recordRoomReading(roomEntityId, sensorId);
+          }
           this.logger.warning("⚠️ Post-reconnect sensor read failed", {
             entityId: sensorId,
             error: error instanceof Error ? error.message : String(error),
           });
         }
       }
+      this.markMissingRoomReadings();
+      // Room snapshot before the reconcile event: the first reevaluation sees
+      // the same room state the reconnect read produced (no stale context).
+      this.dispatchRoomReadings(false);
 
       // 2. Actual unit state. A unit that cannot be read is reported as
       //    unreadable — never assumed off and never assumed commanded.
@@ -361,10 +405,12 @@ export class HVACController {
       // degraded status survives a stop instead of taking the status call down.
       let conditions: HVACContext | undefined;
       let degraded: HVACStatus["degraded"] = this.sensorHealth.status();
+      let roomLimits: HVACStatus["roomLimits"];
       try {
         const machineStatus = this.stateMachine.getStatus();
         conditions = machineStatus.context;
         degraded = machineStatus.degraded;
+        roomLimits = machineStatus.roomLimits;
       } catch {
         this.logger.debug(
           "ℹ️ State machine context unavailable for status (machine stopped)",
@@ -387,6 +433,7 @@ export class HVACController {
         timestamp: new Date().toISOString(),
         // Explicit degraded status, separate from the HVAC state.
         degraded: degraded,
+        roomLimits: roomLimits,
         lastReconcile: this.lastReconcile,
       };
 
@@ -490,6 +537,9 @@ export class HVACController {
 
     // Setup Home Assistant event filtering for temperature sensors
     this.setupSensorsEventHandling(sensors);
+    // Live climate-mode observations clear the opt-in off-dedupe account on a
+    // manual/device heat/cool change; they never fabricate an off account.
+    this.setupUnitModeEventHandling();
 
     // Subscribe HVAC domain actor to event bus
     this.setupEventBusSubscription();
@@ -519,14 +569,213 @@ export class HVACController {
   }
 
   /**
-   * Get all sensors for HVAC system
+   * Get all sensor entity ids the controller must observe: hall, outdoor and
+   * every explicitly mapped room sensor (deduplicated; a deliberately shared
+   * sensor is subscribed once).
    */
   private getSensors(): string[] {
     const sensors = [
       this.hvacOptions.tempSensor,
       this.hvacOptions.outdoorSensor,
     ];
-    return sensors;
+    for (const entity of this.hvacOptions.hvacEntities) {
+      if (entity.enabled && entity.heatingTemperatureSensor) {
+        sensors.push(entity.heatingTemperatureSensor);
+      }
+    }
+    return [...new Set(sensors)];
+  }
+
+  /** Hall/outdoor roles a sensor id feeds (a shared sensor can feed several). */
+  private rolesForSensor(sensorId: string): SensorRole[] {
+    const roles: SensorRole[] = [];
+    if (sensorId === this.hvacOptions.tempSensor) roles.push("hall");
+    if (sensorId === this.hvacOptions.outdoorSensor) roles.push("outdoor");
+    return roles;
+  }
+
+  /** Managed room entity ids mapped to one sensor id. */
+  private roomEntitiesForSensor(sensorId: string): string[] {
+    return this.hvacOptions.hvacEntities
+      .filter(
+        (entity) =>
+          entity.enabled && entity.heatingTemperatureSensor === sensorId,
+      )
+      .map((entity) => entity.entityId);
+  }
+
+  private recordRoomReading(
+    entityId: string,
+    sensorId: string,
+    state?: { state: string; lastReported?: Date; lastUpdated?: Date },
+  ): void {
+    this.roomReadings.set(entityId, {
+      entityId,
+      sensorId,
+      rawState: state?.state,
+      reportedAt: state
+        ? (state.lastReported ?? state.lastUpdated)?.getTime()
+        : undefined,
+      hasReading: !!state,
+    });
+  }
+
+  private roomSnapshot(): RoomReadingSnapshot[] {
+    return [...this.roomReadings.values()];
+  }
+
+  /** Record the faults for rooms whose mapped sensor could not be read. */
+  private markMissingRoomReadings(): void {
+    for (const entity of this.hvacOptions.hvacEntities) {
+      if (!entity.enabled || !entity.heatingTemperatureSensor) continue;
+      if (!this.roomReadings.has(entity.entityId)) {
+        this.recordRoomReading(
+          entity.entityId,
+          entity.heatingTemperatureSensor,
+        );
+      }
+    }
+  }
+
+  private dispatchRoomReadings(
+    evaluate: boolean,
+    observedUnits?: Record<string, string>,
+    bumpProbeGeneration = true,
+  ): void {
+    if (!this.hvacOptions.heating.roomLimits?.enabled) return;
+    // Every newer external room snapshot invalidates in-flight probe results
+    // that were requested before it. A probe's own follow-up dispatch is not an
+    // external supersession (sibling probes may still be in flight).
+    if (bumpProbeGeneration) this.roomProbeGeneration += 1;
+    this.stateMachine.send({
+      type: "ROOM_READINGS",
+      readings: this.roomSnapshot(),
+      evaluate,
+      observedUnits,
+    });
+    this.scheduleRoomProbe();
+  }
+
+  private clearRoomProbeTimer(): void {
+    if (this.roomProbeTimer !== undefined) {
+      clearTimeout(this.roomProbeTimer);
+      this.roomProbeTimer = undefined;
+    }
+  }
+
+  /**
+   * Arm one controller-owned, read-only room freshness/recovery probe at the
+   * tracker's next deadline. There is no periodic polling: this is a single
+   * timer re-armed only after a probe settles or a newer room snapshot arrives.
+   */
+  private scheduleRoomProbe(): void {
+    this.clearRoomProbeTimer();
+    if (this.roomProbeRunning) return; // the running pass re-arms on completion
+    if (!this.hvacOptions.heating.roomLimits?.enabled) return;
+    const signal = this.abortController?.signal;
+    if (!signal || signal.aborted) return;
+
+    const now = Date.now();
+    const next = this.stateMachine.getRoomLimits().nextProbeAt(now);
+    if (next === undefined) return;
+    const delay = Math.max(0, next - now);
+    this.roomProbeTimer = setTimeout(() => {
+      this.roomProbeTimer = undefined;
+      void this.runRoomProbes();
+    }, delay);
+    (this.roomProbeTimer as { unref?: () => void }).unref?.();
+  }
+
+  /** Run every due one-shot room probe once, deduplicated by sensor id. */
+  private async runRoomProbes(): Promise<void> {
+    if (this.roomProbeRunning) return;
+    if (!this.hvacOptions.heating.roomLimits?.enabled) return;
+    const signal = this.abortController?.signal;
+    if (!signal || signal.aborted) return;
+
+    const tracker = this.stateMachine.getRoomLimits();
+    const sensors = tracker.dueProbeSensors(Date.now());
+    if (sensors.length === 0) {
+      this.scheduleRoomProbe();
+      return;
+    }
+
+    this.roomProbeRunning = true;
+    const generation = this.roomProbeGeneration;
+    try {
+      await Promise.all(
+        sensors.map((sensorId) =>
+          this.probeRoomSensor(sensorId, generation, signal),
+        ),
+      );
+    } finally {
+      this.roomProbeRunning = false;
+    }
+    this.scheduleRoomProbe();
+  }
+
+  /**
+   * One bounded, read-only probe of a room sensor. The tracker validates the
+   * value and report age before any fault/recovery/latch change; only a fresh
+   * accepted report updates the snapshot and triggers one evaluation.
+   */
+  private async probeRoomSensor(
+    sensorId: string,
+    generation: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (this.roomProbeInFlight.has(sensorId)) return;
+    this.roomProbeInFlight.add(sensorId);
+    let rawState: string | undefined;
+    let reportedAt: number | undefined;
+    let ok = false;
+    try {
+      const state = await this.haClient.getState(sensorId, signal);
+      rawState = state.state;
+      reportedAt = (state.lastReported ?? state.lastUpdated)?.getTime();
+      ok = Number.isFinite(reportedAt);
+    } catch (error) {
+      this.logger.debug("🔌 Room freshness probe failed", {
+        entityId: sensorId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      this.roomProbeInFlight.delete(sensorId);
+    }
+
+    // A probe that was superseded by a newer room event/reconnect or by stop()
+    // must never be applied, even if its promise resolves later.
+    if (signal.aborted || generation !== this.roomProbeGeneration) {
+      this.logger.debug("⏭️ Room freshness probe result ignored - superseded", {
+        entityId: sensorId,
+      });
+      return;
+    }
+
+    const outcome = this.stateMachine
+      .getRoomLimits()
+      .noteProbeResult(sensorId, { ok, rawState, reportedAt }, Date.now());
+    if (!outcome.fresh) {
+      if (outcome.changed) {
+        // The probe entered/changed a fault without a state_changed event:
+        // publish the status, notification grace and one-shot timer through the
+        // normal room-event path, but never trigger an HVAC evaluation here.
+        this.dispatchRoomReadings(false, undefined, false);
+      }
+      return;
+    }
+
+    const at = new Date(reportedAt as number);
+    for (const entityId of this.roomEntitiesForSensor(sensorId)) {
+      this.recordRoomReading(entityId, sensorId, {
+        state: rawState as string,
+        lastReported: at,
+        lastUpdated: at,
+      });
+    }
+    // A state_reported-only recovery emits no state_changed event: this is the
+    // one normal evaluation that lets the machine act on the recovered room.
+    this.dispatchRoomReadings(true, undefined, false);
   }
 
   /**
@@ -562,6 +811,39 @@ export class HVACController {
   }
 
   /**
+   * Setup live climate-unit mode observation for off deduplication.
+   *
+   * Only enabled units are observed, and only when the opt-in feature is on.
+   * A live state may clear an existing off account (manual/device heat/cool)
+   * but it is never used to establish a new off account.
+   */
+  private setupUnitModeEventHandling(): void {
+    if (!this.hvacOptions.offCommandDeduplication) return;
+    const unitIds = new Set(
+      this.hvacOptions.hvacEntities
+        .filter((entity) => entity.enabled)
+        .map((entity) => entity.entityId),
+    );
+    this.haClient.onStateChanged(
+      (entityId, _oldState, newState, _stateData) => {
+        if (!unitIds.has(entityId)) return;
+        // Local receive time is authoritative; HA's last_changed may be skewed
+        // and must not be mixed into the delivery/observation ordering. The
+        // machine stamps receipt time itself.
+        this.stateMachine.send({
+          type: "UNIT_MODE_OBSERVED",
+          entityId,
+          mode: newState,
+        });
+      },
+    );
+    this.logger.info(
+      "📡 Live climate-unit mode observation enabled for off deduplication",
+      { units: [...unitIds] },
+    );
+  }
+
+  /**
    * Handle sensor state changes - process only the changed sensor
    */
   private handleSensorChange(
@@ -580,19 +862,28 @@ export class HVACController {
       });
 
       // Confirmed report: record Home Assistant's own report timestamp before
-      // deciding anything, so freshness is never inferred from the value.
-      if (
-        entityId === this.hvacOptions.tempSensor ||
-        entityId === this.hvacOptions.outdoorSensor
-      ) {
-        const role: SensorRole =
-          entityId === this.hvacOptions.tempSensor ? "hall" : "outdoor";
+      // deciding anything, so freshness is never inferred from the value. A
+      // sensor may feed hall, outdoor and/or several rooms (shared sensor).
+      const reportedAt =
+        newStateData?.lastReported ?? newStateData?.lastUpdated ?? new Date();
+      for (const role of this.rolesForSensor(entityId)) {
         this.sensorHealth.report(role, {
           entityId,
           rawState: newState,
-          reportedAt:
-            newStateData?.lastReported ?? newStateData?.lastUpdated ?? new Date(),
+          reportedAt,
         });
+      }
+
+      const roomEntities = this.roomEntitiesForSensor(entityId);
+      if (roomEntities.length > 0) {
+        for (const roomEntityId of roomEntities) {
+          this.recordRoomReading(roomEntityId, entityId, {
+            state: newState,
+            lastReported: reportedAt,
+            lastUpdated: reportedAt,
+          });
+        }
+        this.dispatchRoomReadings(true);
       }
 
       // Get current temperatures from state machine context
@@ -641,7 +932,8 @@ export class HVACController {
           updatedData.indoorTemp = currentContext.indoorTemp;
         }
       } else {
-        // Not a monitored sensor, skip
+        // A room-only sensor update has already dispatched its room snapshot;
+        // it must not be classified as outdoor or rewrite hall conditions.
         return;
       }
 
@@ -696,27 +988,42 @@ export class HVACController {
       for (const sensorId of this.getSensors()) {
         try {
           const state = await this.haClient.getState(sensorId);
-          this.sensorHealth.report(sensorId === this.hvacOptions.tempSensor ? "hall" : "outdoor", {
-            entityId: sensorId,
-            rawState: state.state,
-            reportedAt: state.lastReported ?? state.lastUpdated,
-          });
+          for (const healthRole of this.rolesForSensor(sensorId)) {
+            this.sensorHealth.report(healthRole, {
+              entityId: sensorId,
+              rawState: state.state,
+              reportedAt: state.lastReported ?? state.lastUpdated,
+            });
+          }
+          for (const roomEntityId of this.roomEntitiesForSensor(sensorId)) {
+            this.recordRoomReading(roomEntityId, sensorId, {
+              state: state.state,
+              lastReported: state.lastReported,
+              lastUpdated: state.lastUpdated,
+            });
+          }
           const parsed = parseFloat(state.state);
           if (Number.isFinite(parsed)) {
             const calibrated = this.applyCalibration(sensorId, parsed);
             if (sensorId === this.hvacOptions.tempSensor) {
               updatedData.indoorTemp = calibrated;
-            } else {
+            }
+            if (sensorId === this.hvacOptions.outdoorSensor) {
               updatedData.outdoorTemp = calibrated;
             }
           }
         } catch (error) {
+          for (const roomEntityId of this.roomEntitiesForSensor(sensorId)) {
+            this.recordRoomReading(roomEntityId, sensorId);
+          }
           this.logger.warning("⚠️ Sensor recovery read failed", {
             entityId: sensorId,
             error: error instanceof Error ? error.message : String(error),
           });
         }
       }
+      this.markMissingRoomReadings();
+      this.dispatchRoomReadings(false);
 
       // One evaluation; the machine's ordinary update path decides the rest.
       if (
@@ -779,27 +1086,62 @@ export class HVACController {
       // Get all sensor readings once at startup. Home Assistant's own report
       // timestamp is the freshness reference: a failed read is an immediate
       // "no reading" fault, never an assumed reading.
+      const failedRoles = new Map<SensorRole, string>();
       for (const sensorId of sensors) {
-        const role: SensorRole =
-          sensorId === this.hvacOptions.tempSensor ? "hall" : "outdoor";
         try {
           const state = await this.haClient.getState(sensorId);
           sensorStates[sensorId] = state.state;
-          this.sensorHealth.report(role, {
-            entityId: sensorId,
-            rawState: state.state,
-            reportedAt: state.lastReported ?? state.lastUpdated,
-          });
+          for (const role of this.rolesForSensor(sensorId)) {
+            this.sensorHealth.report(role, {
+              entityId: sensorId,
+              rawState: state.state,
+              reportedAt: state.lastReported ?? state.lastUpdated,
+            });
+          }
+          for (const roomEntityId of this.roomEntitiesForSensor(sensorId)) {
+            this.recordRoomReading(roomEntityId, sensorId, {
+              state: state.state,
+              lastReported: state.lastReported,
+              lastUpdated: state.lastUpdated,
+            });
+          }
         } catch (error) {
+          for (const role of this.rolesForSensor(sensorId)) {
+            failedRoles.set(role, sensorId);
+          }
+          for (const roomEntityId of this.roomEntitiesForSensor(sensorId)) {
+            this.recordRoomReading(roomEntityId, sensorId);
+          }
+          sensorStates[sensorId] = "";
           this.logger.warning("⚠️ Startup sensor read failed", {
             entityId: sensorId,
-            role,
             error: error instanceof Error ? error.message : String(error),
           });
-          sensorStates[sensorId] = "";
-          this.sensorHealth.noteNoReading(role);
         }
       }
+      for (const role of failedRoles.keys()) this.sensorHealth.noteNoReading(role);
+      this.markMissingRoomReadings();
+
+      // Unit modes read in the same initialization snapshot. A unit observed
+      // running is exempt from the conservative startup minimum-off window.
+      const observedUnits: Record<string, string> = {};
+      for (const entity of this.hvacOptions.hvacEntities) {
+        if (!entity.enabled) continue;
+        try {
+          const state = await this.haClient.getState(entity.entityId);
+          observedUnits[entity.entityId] = state.state;
+        } catch (error) {
+          this.logger.debug("ℹ️ Startup unit state read failed", {
+            entityId: entity.entityId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      // Room snapshot is dispatched BEFORE the hall/outdoor conditions so the
+      // first heating evaluation already sees a validated room state. No
+      // transient heat from an as-yet-unread warm room.
+      this.dispatchRoomReadings(false, observedUnits);
 
       // Parse temperatures and apply calibration
       const rawIndoorTemp = parseFloat(sensorStates[this.hvacOptions.tempSensor]);

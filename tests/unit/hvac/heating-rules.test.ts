@@ -5,8 +5,9 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { HVACStateMachine } from "../../../src/hvac/state-machine.ts";
 import { type HvacOptions } from "../../../src/config/config.ts";
-import { HVACMode, SystemMode } from "../../../src/types/common.ts";
+import { SystemMode } from "../../../src/types/common.ts";
 import { HomeAssistantClient } from "../../../src/home-assistant/client.ts";
+import type { HassServiceCallImpl } from "../../../src/home-assistant/models.ts";
 import { setupTestLogging } from "../../test-helpers.ts";
 
 class MockHomeAssistantClient extends HomeAssistantClient {
@@ -50,16 +51,18 @@ class MockHomeAssistantClient extends HomeAssistantClient {
     });
   }
 
-  override async callService(serviceCall: {
-    entity_id: string;
-    domain: string;
-    service: string;
-    service_data?: Record<string, unknown>;
-  }): Promise<void> {
+  override async callService(
+    serviceCall: HassServiceCallImpl,
+    _signal?: AbortSignal,
+  ): Promise<void> {
+    const entityId =
+      (serviceCall.target?.entityId as string) ??
+      (serviceCall.serviceData?.entity_id as string) ??
+      "unknown";
     this.serviceCalls.push({
-      entityId: serviceCall.entity_id,
+      entityId,
       service: `${serviceCall.domain}.${serviceCall.service}`,
-      data: serviceCall.service_data,
+      data: serviceCall.serviceData,
     });
   }
 
@@ -141,6 +144,7 @@ const makeOptions = (): HvacOptions => ({
     startWeekday: 7,
     end: 22,
   },
+  sensorStalenessMs: 30 * 60 * 1000,
   evaluationCacheMs: 0,
 });
 

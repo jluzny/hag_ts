@@ -64,6 +64,14 @@ hvacOptions:
             - "climate.living_room_ac"
             - "climate.radek_ac"
 
+    # Opt-in per-room warm limits. Kept disabled here until room sensor
+    # identities and calibration are verified by read-only inspection.
+    roomLimits:
+      enabled: false
+      stopAtOrAbove: 21.3
+      resumeAtOrBelow: 20.7
+      minimumOffSeconds: 600
+
   cooling:
     temperature: 24.3
     presetMode: "wind_free"

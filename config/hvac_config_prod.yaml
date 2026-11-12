@@ -19,25 +19,38 @@ hvacOptions:
   tempSensor: "sensor.1st_floor_hall_multisensor_temperature"
   outdoorSensor: "sensor.openweathermap_temperature"
   systemMode: "auto"
+  # Opt-in: suppress repeated global off requests for units already reliably off.
+  # Failed/ambiguous stops stay pending; defrost/manual paths are unaffected.
+  offCommandDeduplication: true
   temperatureCalibration:
-    "sensor.1st_floor_hall_multisensor_temperature": +0.8 # Add 0.5°C to indoor sensor readings
+    "sensor.1st_floor_hall_multisensor_temperature": +0.8 # Add 0.8°C to indoor sensor readings
 
   hvacEntities:
     - entityId: "climate.living_room_ac"
       enabled: true
       defrost: true
+      heatingTemperatureSensor: "sensor.living_room_ac_temperature"
+      reportingMode: "change_only"
     - entityId: "climate.bedroom_ac"
       enabled: true
       defrost: false
+      heatingTemperatureSensor: "sensor.bedroom_ac_temperature"
+      reportingMode: "change_only"
     - entityId: "climate.matej_ac"
       enabled: true
       defrost: false
+      heatingTemperatureSensor: "sensor.matej_ac_temperature"
+      reportingMode: "change_only"
     - entityId: "climate.anicka_ac"
       enabled: true
       defrost: false
+      heatingTemperatureSensor: "sensor.anicka_ac_temperature"
+      reportingMode: "change_only"
     - entityId: "climate.radek_ac"
       enabled: true
       defrost: false
+      heatingTemperatureSensor: "sensor.radek_ac_temperature"
+      reportingMode: "change_only"
 
   heating:
     temperature: 21.0
@@ -47,6 +60,18 @@ hvacOptions:
       indoorMax: 21.8
       outdoorMin: -5.0
       outdoorMax: 15.0
+    # Prepared for deployment, deliberately disabled until the five derived
+    # SmartThings sensor entities are re-verified read-only on the server.
+    # change_only accepts stale numeric readings but fails closed on
+    # unavailable/unknown/read-failure/HA-disconnect.
+    roomLimits:
+      enabled: false
+      stopAtOrAbove: 21.8
+      resumeAtOrBelow: 21.2
+      minimumOffSeconds: 600
+      # Require a continuous known below-resume period before release/rejoin.
+      # Warm stops remain immediate.
+      resumeStabilitySeconds: 600
     defrost:
       enabled: true
       intervalHours: 2

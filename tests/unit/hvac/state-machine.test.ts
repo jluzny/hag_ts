@@ -55,6 +55,7 @@ const mockHvacOptions: HvacOptions = {
     startWeekday: 7,
     end: 22,
   },
+  sensorStalenessMs: 30 * 60 * 1000,
   evaluationCacheMs: 0,
 };
 
@@ -740,6 +741,7 @@ test("HVAC State Machine Creation - Handle minimal configuration", () => {
         outdoorMax: 40.0,
       },
     },
+    sensorStalenessMs: 30 * 60 * 1000,
     evaluationCacheMs: 0,
   };
 
