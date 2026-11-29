@@ -72,6 +72,9 @@ hvacOptions:
       # Require a continuous known below-resume period before release/rejoin.
       # Warm stops remain immediate.
       resumeStabilitySeconds: 600
+      # Idle AC sensors stop reporting; after 60 min without a report an idle
+      # (not heating) unit's reading stops blocking an automatic start.
+      staleMeasurementMinutes: 60
     defrost:
       enabled: true
       intervalHours: 2

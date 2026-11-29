@@ -261,6 +261,12 @@ export class RoomLimits {
     return (this.config?.minimumOffSeconds ?? 0) * 1000;
   }
 
+  /** Idle-sensor expiry in ms; undefined keeps legacy accept-stale behaviour. */
+  get staleMeasurementMs(): number | undefined {
+    const minutes = this.config?.staleMeasurementMinutes;
+    return minutes === undefined ? undefined : minutes * 60 * 1000;
+  }
+
   get resumeStabilityMs(): number {
     return (this.config?.resumeStabilitySeconds ?? 0) * 1000;
   }
@@ -595,6 +601,15 @@ export class RoomLimits {
           consider(room.resumeStableSinceMs + this.resumeStabilityMs);
         }
       }
+      if (
+        this.staleMeasurementMs !== undefined &&
+        room.reportingMode === "change_only" &&
+        room.reportedAt !== undefined &&
+        !room.fault &&
+        !this.isRunningHeatRecord(room)
+      ) {
+        consider(room.reportedAt + this.staleMeasurementMs);
+      }
       if (room.fault) {
         if (!room.alertIssued) {
           consider((room.faultSince ?? now) + this.notificationGraceMs);
@@ -656,9 +671,10 @@ export class RoomLimits {
     const room = this.rooms.get(entityId);
     if (!room) return false;
     if (!this.isUsable(room, now)) return false;
-    if (room.inhibited) return false;
+    const expired = this.isMeasurementExpired(room, now);
+    if (room.inhibited && !expired) return false;
     if (room.calibratedTemp === undefined) return false;
-    if (room.calibratedTemp >= this.stopAtOrAbove) return false;
+    if (!expired && room.calibratedTemp >= this.stopAtOrAbove) return false;
     if (room.cooldownUntilMs !== undefined && now < room.cooldownUntilMs) {
       return false;
     }
@@ -684,6 +700,11 @@ export class RoomLimits {
     if (!room) return false;
     if (!this.mayHeat(entityId, now)) return false;
     if (room.calibratedTemp === undefined) return false;
+    // An expired idle-sensor reading carries no evidence about the room: it
+    // neither blocks nor authorizes on its own. The start is a bounded probe
+    // (hall master, outdoor range, schedule and minimum-off still apply); the
+    // next real report re-applies the warm latch.
+    if (this.isMeasurementExpired(room, now)) return true;
     // Every automatic OFF -> HEAT start needs a real at/below-resume
     // observation; merely being below the stop threshold is not enough.
     if (room.calibratedTemp > this.resumeAtOrBelow) return false;
@@ -1075,8 +1096,23 @@ export class RoomLimits {
     }
   }
 
+  /**
+   * change_only measurement that has not been re-reported for
+   * `staleMeasurementMinutes` while the unit is not running heat. A running
+   * unit keeps its reading authoritative (its sensor should be reporting).
+   */
+  private isMeasurementExpired(room: RoomRecord, now: number): boolean {
+    const maxAge = this.staleMeasurementMs;
+    if (maxAge === undefined) return false;
+    if (room.reportingMode !== "change_only") return false;
+    if (room.reportedAt === undefined) return false;
+    if (this.isRunningHeatRecord(room)) return false;
+    return now - room.reportedAt >= maxAge;
+  }
+
   private isWarmRecord(room: RoomRecord): boolean {
     if (!this.isUsable(room, this.now())) return false;
+    if (this.isMeasurementExpired(room, this.now())) return false;
     return (
       room.calibratedTemp !== undefined &&
       room.calibratedTemp >= this.stopAtOrAbove

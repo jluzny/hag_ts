@@ -937,3 +937,66 @@ describe("RoomLimits - change-only reporting mode", () => {
     expect(tracker.mayHeat("climate.living_room_ac")).toBe(true);
   });
 });
+
+describe("RoomLimits - staleMeasurementMinutes (idle change_only sensor)", () => {
+  const withStale = (minutes?: number): HvacOptions => {
+    const o = options({ reportingMode: "change_only" });
+    (o.heating.roomLimits as { staleMeasurementMinutes?: number }).staleMeasurementMinutes = minutes;
+    return o;
+  };
+  const BED = "climate.bedroom_ac";
+
+  test("legacy: a stale warm latch pins an idle room off forever", () => {
+    const now = { value: 1_000_000 };
+    const t = makeTracker(withStale(undefined), now);
+    t.ingest(reading(BED, SENSOR_BEDROOM, "22", now.value));
+    now.value += 6 * 3600_000;
+    expect(t.mayHeat(BED)).toBe(false);
+    expect(t.wantsHeat(BED)).toBe(false);
+  });
+
+  test("expired idle reading no longer blocks start, but only after the timeout and the minimum-off", () => {
+    const now = { value: 1_000_000 };
+    const t = makeTracker(withStale(60), now);
+    t.ingest(reading(BED, SENSOR_BEDROOM, "22", now.value));
+    now.value += 59 * 60_000;
+    expect(t.mayHeat(BED)).toBe(false);
+    now.value += 2 * 60_000;
+    expect(t.mayHeat(BED)).toBe(true);
+    expect(t.wantsHeat(BED)).toBe(true);
+    expect(t.isWarm(BED)).toBe(false);
+    expect(t.wantsStop(BED)).toBe(false);
+  });
+
+  test("minimum-off cooldown still applies to an expired reading", () => {
+    const now = { value: 1_000_000 };
+    const t = makeTracker(withStale(5), now);
+    t.ingest(reading(BED, SENSOR_BEDROOM, "22", now.value));
+    t.noteOffDelivered(BED, now.value + 4 * 60_000);
+    now.value += 6 * 60_000; // expired, but cooldown (600 s) runs to +14 min
+    expect(t.mayHeat(BED)).toBe(false);
+    now.value += 9 * 60_000;
+    expect(t.mayHeat(BED)).toBe(true);
+  });
+
+  test("a running unit keeps its reading authoritative; a fresh warm report re-latches", () => {
+    const now = { value: 1_000_000 };
+    const t = makeTracker(withStale(60), now);
+    t.ingest(reading(BED, SENSOR_BEDROOM, "22", now.value));
+    now.value += 2 * 3600_000;
+    expect(t.mayHeat(BED)).toBe(true);
+    t.noteHeatDelivered(BED);
+    expect(t.mayHeat(BED)).toBe(false); // running: stale warm reading is authoritative again
+    t.ingest(reading(BED, SENSOR_BEDROOM, "22", now.value + 1));
+    expect(t.isInhibited(BED)).toBe(true);
+    expect(t.wantsStop(BED)).toBe(true);
+  });
+
+  test("nextWakeAt schedules the expiry for an idle room", () => {
+    const now = { value: 1_000_000 };
+    const t = makeTracker(withStale(60), now);
+    t.ingest(reading(BED, SENSOR_BEDROOM, "22", now.value));
+    const wake = t.nextWakeAt(now.value);
+    expect(wake).toBeLessThanOrEqual(now.value + 60 * 60_000);
+  });
+});
