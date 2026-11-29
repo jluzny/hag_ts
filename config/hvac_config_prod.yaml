@@ -106,7 +106,7 @@ hvacOptions:
     end: 22
 
   evaluationCacheMs: 100 # Cache evaluations for 100ms
-  sensorStalenessMs: 1800000 # 30 minutes - per-unit sensors older than this are considered stale
+  sensorStalenessMs: 3600000 # 60 minutes - cooling: per-unit sensors older than this are replaced by the hall sensor (aligned with roomLimits.staleMeasurementMinutes)
 
   # Degraded-mode fault alerts (hall sensor, outdoor sensor, Home Assistant
   # connection) go through the Hermes home-assistant profile's Telegram route.
