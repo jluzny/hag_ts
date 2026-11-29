@@ -65,7 +65,7 @@ hvacOptions:
     # change_only accepts stale numeric readings but fails closed on
     # unavailable/unknown/read-failure/HA-disconnect.
     roomLimits:
-      enabled: false
+      enabled: true
       stopAtOrAbove: 21.8
       resumeAtOrBelow: 21.2
       minimumOffSeconds: 600
