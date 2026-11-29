@@ -72,9 +72,9 @@ hvacOptions:
       # Require a continuous known below-resume period before release/rejoin.
       # Warm stops remain immediate.
       resumeStabilitySeconds: 600
-      # Idle AC sensors stop reporting; after 60 min without a report an idle
+      # Idle AC sensors stop reporting; after 30 min without a report an idle
       # (not heating) unit's reading stops blocking an automatic start.
-      staleMeasurementMinutes: 60
+      staleMeasurementMinutes: 30
     defrost:
       enabled: true
       intervalHours: 2
@@ -106,7 +106,7 @@ hvacOptions:
     end: 22
 
   evaluationCacheMs: 100 # Cache evaluations for 100ms
-  sensorStalenessMs: 3600000 # 60 minutes - cooling: per-unit sensors older than this are replaced by the hall sensor (aligned with roomLimits.staleMeasurementMinutes)
+  sensorStalenessMs: 1800000 # 30 minutes - cooling: per-unit sensors older than this are replaced by the hall sensor (aligned with roomLimits.staleMeasurementMinutes)
 
   # Degraded-mode fault alerts (hall sensor, outdoor sensor, Home Assistant
   # connection) go through the Hermes home-assistant profile's Telegram route.
