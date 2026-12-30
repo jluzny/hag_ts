@@ -137,10 +137,10 @@ describe("committed production config states the intended settings", () => {
     // code default applies.
     expect(parsed.hvacOptions.notificationGraceMinutes).toBeUndefined();
 
-    // Room warm limits are active in production. The local AC integration polls
-    // continuously, so room readings have no age limit.
+    // Room warm limits are active in production. An idle unit can hold an old
+    // warm reading, so room readings must keep an age limit.
     expect(parsed.hvacOptions.heating.roomLimits?.enabled).toBe(true);
-    expect(parsed.hvacOptions.sensorStalenessMs).toBe(0);
+    expect(parsed.hvacOptions.sensorStalenessMs).toBe(30 * 60_000);
   });
 
   test("the approved off-dedupe and resume-stability opt-ins are committed", () => {

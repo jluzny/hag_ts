@@ -382,7 +382,7 @@ export const HvacOptionsSchema = z.object({
     .min(0)
     .default(30 * 60 * 1000)
     .describe(
-      "Max age in ms for per-unit room readings, for heating and cooling. Cooling replaces an expired reading with the hall value. Heating stops letting an expired change_only reading of an idle unit block an automatic start. 0 disables the age check: use it when the source polls the unit continuously and becomes unavailable on failure, so an unchanged value is still current. Unavailable readings are never used.",
+      "Max age in ms for per-unit room readings, for heating and cooling. Cooling replaces an expired reading with the hall value. Heating stops letting an expired change_only reading of an idle unit block an automatic start. 0 disables the age check: use it only when the unit itself keeps measuring while idle; polling alone does not prove that. Unavailable readings are never used.",
     ),
   sensorHealth: SensorHealthOptionsSchema,
   alerts: AlertOptionsSchema,

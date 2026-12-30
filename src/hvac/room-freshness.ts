@@ -4,10 +4,9 @@
  *
  * `hvacOptions.sensorStalenessMs` is the only setting:
  * - `> 0`: a reading not re-reported for that long is expired. Needed when the
- *   source freezes at an old value while the unit is idle (cloud push).
- * - `0`: readings never expire by age. Correct when the source polls the unit
- *   continuously and turns `unavailable` on failure: an unchanged value then
- *   simply means an unchanged temperature.
+ *   source can hold an old value while the unit is idle.
+ * - `0`: readings never expire by age. Correct only when the unit itself keeps
+ *   measuring while idle; polling alone does not prove that.
  *
  * Availability is separate: an unavailable/non-numeric reading is never usable,
  * whatever its age.

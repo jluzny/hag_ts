@@ -107,10 +107,11 @@ hvacOptions:
     end: 22
 
   evaluationCacheMs: 100 # Cache evaluations for 100ms
-  # Room reading age limit, heating and cooling. 0 = no limit: the local AC
-  # integration polls every unit every 30 s, also while off, and becomes
-  # unavailable on failure, so an unchanged temperature is still current.
-  sensorStalenessMs: 0
+  # Room reading age limit, heating and cooling (30 minutes). Do not set 0:
+  # the units are polled while off, but the Bedroom unit was seen holding 22 °C
+  # for 93 minutes while off and dropping to 21 °C within 31 s of starting
+  # (2026-12-30), so without a limit it would stay off.
+  sensorStalenessMs: 1800000
 
   # Degraded-mode fault alerts (hall sensor, outdoor sensor, Home Assistant
   # connection) go through the Hermes home-assistant profile's Telegram route.
