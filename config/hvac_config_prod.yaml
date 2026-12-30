@@ -24,6 +24,9 @@ hvacOptions:
   offCommandDeduplication: true
   temperatureCalibration:
     "sensor.1st_floor_hall_multisensor_temperature": +0.8 # Add 0.8°C to indoor sensor readings
+    # The unit measures its own warm airflow and reads above the 1st floor hall.
+    # Applies to cooling as well: review before the cooling season.
+    "sensor.living_room_ac_temperature": -2.0
 
   hvacEntities:
     - entityId: "climate.living_room_ac"
@@ -54,7 +57,7 @@ hvacOptions:
 
   heating:
     temperature: 21.0
-    presetMode: "wind_free_sleep"
+    presetMode: "windfree_sleep"
     temperatureThresholds:
       indoorMin: 21.2
       indoorMax: 21.8
@@ -93,7 +96,7 @@ hvacOptions:
 
   cooling:
     temperature: 25.0
-    presetMode: "wind_free"
+    presetMode: "windfree"
     temperatureThresholds:
       indoorMin: 23.7
       indoorMax: 24.5
