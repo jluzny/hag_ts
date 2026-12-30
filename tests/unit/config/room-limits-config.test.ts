@@ -232,15 +232,14 @@ describe("roomLimits configuration", () => {
   });
 });
 
-describe("committed configs keep room limits disabled or absent", () => {
+describe("committed configs enable room limits only in production", () => {
   const configs = [
     "config/hvac_config_dev.yaml",
     "config/hvac_config_test.yaml",
     "config/hvac_config_unit_test.yaml",
-    "config/hvac_config_prod.yaml",
   ];
 
-  test("production room limits are absent or explicitly disabled", () => {
+  test("production room limits are enabled with explicit room sensors", () => {
     const prod = parse(
       readFileSync(
         `${import.meta.dir}/../../../config/hvac_config_prod.yaml`,
@@ -256,8 +255,7 @@ describe("committed configs keep room limits disabled or absent", () => {
         }>;
       };
     };
-    const limits = prod.hvacOptions.heating.roomLimits;
-    expect(limits === undefined || limits.enabled === false).toBe(true);
+    expect(prod.hvacOptions.heating.roomLimits?.enabled).toBe(true);
     expect(prod.hvacOptions.hvacEntities.map((unit) => unit.entityId)).toEqual([
       "climate.living_room_ac",
       "climate.bedroom_ac",
@@ -275,7 +273,7 @@ describe("committed configs keep room limits disabled or absent", () => {
     ).toBe(true);
   });
 
-  test("every tracked config loads with room limits disabled or absent", () => {
+  test("every non-production config loads with room limits disabled or absent", () => {
     for (const relative of configs) {
       const text = readFileSync(
         `${import.meta.dir}/../../../${relative}`,

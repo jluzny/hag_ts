@@ -60,6 +60,7 @@ interface ProdConfig {
     alerts?: {
       telegram?: { enabled: boolean; botToken: string; chatId: string };
     };
+    sensorStalenessMs?: number;
     notificationGraceMinutes?: number;
     hvacEntities: Array<{ entityId: string; enabled: boolean; defrost: boolean }>;
     heating: {
@@ -116,7 +117,7 @@ describe("committed production config states the intended settings", () => {
     ]);
 
     expect(parsed.hvacOptions.heating.temperature).toBe(21.0);
-    expect(parsed.hvacOptions.heating.presetMode).toBe("wind_free_sleep");
+    expect(parsed.hvacOptions.heating.presetMode).toBe("windfree_sleep");
     expect(parsed.hvacOptions.heating.temperatureThresholds).toEqual({
       indoorMin: 21.2,
       indoorMax: 21.8,
@@ -124,7 +125,7 @@ describe("committed production config states the intended settings", () => {
       outdoorMax: 15.0,
     });
     expect(parsed.hvacOptions.cooling.temperature).toBe(25.0);
-    expect(parsed.hvacOptions.cooling.presetMode).toBe("wind_free");
+    expect(parsed.hvacOptions.cooling.presetMode).toBe("windfree");
     expect(parsed.hvacOptions.cooling.temperatureThresholds).toEqual({
       indoorMin: 23.7,
       indoorMax: 24.5,
@@ -136,10 +137,10 @@ describe("committed production config states the intended settings", () => {
     // code default applies.
     expect(parsed.hvacOptions.notificationGraceMinutes).toBeUndefined();
 
-    // Room literal warm limits are not activated until the room sensor
-    // identities and calibration are verified by read-only inspection.
-    const roomLimits = parsed.hvacOptions.heating.roomLimits;
-    expect(roomLimits === undefined || roomLimits.enabled === false).toBe(true);
+    // Room warm limits are active in production. The local AC integration polls
+    // continuously, so room readings have no age limit.
+    expect(parsed.hvacOptions.heating.roomLimits?.enabled).toBe(true);
+    expect(parsed.hvacOptions.sensorStalenessMs).toBe(0);
   });
 
   test("the approved off-dedupe and resume-stability opt-ins are committed", () => {

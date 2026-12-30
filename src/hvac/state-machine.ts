@@ -31,6 +31,7 @@ import {
   type RoomLimitsStatus,
   type RoomReadingSnapshot,
 } from "./room-limits.ts";
+import { isRoomReadingExpired, roomReadingMaxAgeMs } from "./room-freshness.ts";
 import { selectNotifier } from "./notifier.ts";
 
 /**
@@ -2882,8 +2883,8 @@ export function createHVACMachine(
               systemIndoorTemp !== undefined &&
               systemIndoorTemp > hvacOptions.cooling.temperatureThresholds.indoorMin;
 
-            // Staleness threshold for per-unit sensor readings (default: 30 min)
-            const stalenessMs = hvacOptions.sensorStalenessMs ?? 30 * 60 * 1000;
+            // Same age policy as the heating room limits
+            const stalenessMs = roomReadingMaxAgeMs(hvacOptions.sensorStalenessMs);
             const now = Date.now();
 
             logger.info("❄️ Executing cooling control on entities", {
@@ -2914,10 +2915,16 @@ export function createHVACMachine(
                 const roomTemp = parseFloat(tempState.state);
 
                 // Check if the sensor reading is stale
-                const sensorAge = tempState.lastUpdated
-                  ? now - tempState.lastUpdated.getTime()
-                  : Infinity;
-                const isStale = sensorAge > stalenessMs;
+                const reportedAt = (
+                  tempState.lastReported ?? tempState.lastUpdated
+                )?.getTime();
+                const sensorAge =
+                  reportedAt !== undefined ? now - reportedAt : Infinity;
+                // An unavailable room reading must not authorize cooling by
+                // itself, whatever the age policy: use the hall as well.
+                const isStale =
+                  !Number.isFinite(roomTemp) ||
+                  isRoomReadingExpired(reportedAt, stalenessMs, now);
 
                 // When stale, fall back to the system (hall) sensor temperature
                 const effectiveRoomTemp = isStale ? (systemIndoorTemp ?? roomTemp) : roomTemp;
@@ -2930,7 +2937,7 @@ export function createHVACMachine(
                       : effectiveRoomTemp);
 
                 if (isStale) {
-                  logger.info("🕰️ Stale sensor detected — using hall sensor fallback", {
+                  logger.info("🕰️ Stale or unavailable room sensor — using hall sensor fallback", {
                     entityId: entity.entityId,
                     tempSensorId,
                     staleTemp: roomTemp,

@@ -178,16 +178,6 @@ export const RoomLimitsOptionsSchema = z
       .describe(
         "Optional continuous-below-resume dwell before a warm latch may release. Default 0 preserves immediate release. The dwell starts at the local time a real valid reading at/below resumeAtOrBelow is ingested; it is not restarted by cached/unchanged reads, and it is reset by a newer valid reading above resume, a fault, invalid/unavailable data or a disconnect. Warm stops are never delayed by this value.",
       ),
-    staleMeasurementMinutes: z
-      .number()
-      .int()
-      .min(5)
-      // 24h upper bound, matching the other software tuning bounds.
-      .max(1440)
-      .optional()
-      .describe(
-        "Optional expiry for a change_only room reading that has not been re-reported for this many minutes while the unit is NOT running heat. An expired reading no longer blocks an automatic start (warm latch/dwell), because an idle AC's own sensor stops reporting and would otherwise pin the room off forever. The start is still gated by the hall master, outdoor range, schedule and minimum-off cooldown; once the unit runs, the next real report re-applies the normal warm latch. Omitted keeps the legacy accept-stale behaviour.",
-      ),
   })
   .refine((data) => data.resumeAtOrBelow < data.stopAtOrAbove, {
     message: "resumeAtOrBelow must be lower than stopAtOrAbove",
@@ -392,7 +382,7 @@ export const HvacOptionsSchema = z.object({
     .min(0)
     .default(30 * 60 * 1000)
     .describe(
-      "Max age in ms for per-unit sensor readings. Readings older than this are considered stale and replaced by the hall sensor value.",
+      "Max age in ms for per-unit room readings, for heating and cooling. Cooling replaces an expired reading with the hall value. Heating stops letting an expired change_only reading of an idle unit block an automatic start. 0 disables the age check: use it when the source polls the unit continuously and becomes unavailable on failure, so an unchanged value is still current. Unavailable readings are never used.",
     ),
   sensorHealth: SensorHealthOptionsSchema,
   alerts: AlertOptionsSchema,

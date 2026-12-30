@@ -938,21 +938,29 @@ describe("RoomLimits - change-only reporting mode", () => {
   });
 });
 
-describe("RoomLimits - staleMeasurementMinutes (idle change_only sensor)", () => {
-  const withStale = (minutes?: number): HvacOptions => {
+describe("RoomLimits - sensorStalenessMs (idle change_only sensor)", () => {
+  const withStale = (minutes: number): HvacOptions => {
     const o = options({ reportingMode: "change_only" });
-    (o.heating.roomLimits as { staleMeasurementMinutes?: number }).staleMeasurementMinutes = minutes;
+    (o as { sensorStalenessMs?: number }).sensorStalenessMs = minutes * 60_000;
     return o;
   };
   const BED = "climate.bedroom_ac";
 
-  test("legacy: a stale warm latch pins an idle room off forever", () => {
+  test("0: an unchanged but available warm reading keeps blocking, an unavailable one never starts heat", () => {
     const now = { value: 1_000_000 };
-    const t = makeTracker(withStale(undefined), now);
+    const t = makeTracker(withStale(0), now);
     t.ingest(reading(BED, SENSOR_BEDROOM, "22", now.value));
     now.value += 6 * 3600_000;
     expect(t.mayHeat(BED)).toBe(false);
     expect(t.wantsHeat(BED)).toBe(false);
+    t.ingest(reading(BED, SENSOR_BEDROOM, "unavailable", now.value));
+    now.value += 3600_000;
+    expect(t.mayHeat(BED)).toBe(false);
+    // A real cooler reading releases the room after the stability window.
+    t.ingest(reading(BED, SENSOR_BEDROOM, "20", now.value));
+    now.value += 601_000;
+    t.refreshRelease(now.value);
+    expect(t.wantsHeat(BED)).toBe(true);
   });
 
   test("expired idle reading no longer blocks start, but only after the timeout and the minimum-off", () => {

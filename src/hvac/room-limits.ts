@@ -21,6 +21,7 @@ import type { HvacOptions, RoomLimitsOptions } from "../config/config.ts";
 import type { LoggerService } from "../core/logging.ts";
 import type { Notifier } from "./notifier.ts";
 import { NullNotifier } from "./notifier.ts";
+import { isRoomReadingExpired, roomReadingMaxAgeMs } from "./room-freshness.ts";
 import {
   PROBE_RETRY_BACKOFF_MS,
   parseSensorReading,
@@ -179,6 +180,8 @@ export class RoomLimits {
   private readonly now: () => number;
   private readonly calibration: Record<string, number>;
   private readonly reportTimeoutMs: number;
+  /** Idle change_only reading expiry in ms; undefined means never by age. */
+  private readonly readingMaxAgeMs?: number;
   private readonly notificationGraceMs: number;
   private readonly dailyReminderMs: number;
   private readonly rooms = new Map<string, RoomRecord>();
@@ -197,6 +200,7 @@ export class RoomLimits {
     this.notifier = deps.notifier ?? new NullNotifier();
     this.now = deps.now ?? (() => Date.now());
     this.calibration = deps.hvacOptions.temperatureCalibration ?? {};
+    this.readingMaxAgeMs = roomReadingMaxAgeMs(deps.hvacOptions.sensorStalenessMs);
     this.reportTimeoutMs =
       deps.reportTimeoutMs ??
       deps.hvacOptions.sensorHealth?.reportTimeoutMs ??
@@ -259,12 +263,6 @@ export class RoomLimits {
 
   get minimumOffMs(): number {
     return (this.config?.minimumOffSeconds ?? 0) * 1000;
-  }
-
-  /** Idle-sensor expiry in ms; undefined keeps legacy accept-stale behaviour. */
-  get staleMeasurementMs(): number | undefined {
-    const minutes = this.config?.staleMeasurementMinutes;
-    return minutes === undefined ? undefined : minutes * 60 * 1000;
   }
 
   get resumeStabilityMs(): number {
@@ -602,13 +600,13 @@ export class RoomLimits {
         }
       }
       if (
-        this.staleMeasurementMs !== undefined &&
+        this.readingMaxAgeMs !== undefined &&
         room.reportingMode === "change_only" &&
         room.reportedAt !== undefined &&
         !room.fault &&
         !this.isRunningHeatRecord(room)
       ) {
-        consider(room.reportedAt + this.staleMeasurementMs);
+        consider(room.reportedAt + this.readingMaxAgeMs);
       }
       if (room.fault) {
         if (!room.alertIssued) {
@@ -1097,17 +1095,15 @@ export class RoomLimits {
   }
 
   /**
-   * change_only measurement that has not been re-reported for
-   * `staleMeasurementMinutes` while the unit is not running heat. A running
+   * change_only measurement that has not been re-reported within
+   * `sensorStalenessMs` while the unit is not running heat. A running
    * unit keeps its reading authoritative (its sensor should be reporting).
    */
   private isMeasurementExpired(room: RoomRecord, now: number): boolean {
-    const maxAge = this.staleMeasurementMs;
-    if (maxAge === undefined) return false;
     if (room.reportingMode !== "change_only") return false;
     if (room.reportedAt === undefined) return false;
     if (this.isRunningHeatRecord(room)) return false;
-    return now - room.reportedAt >= maxAge;
+    return isRoomReadingExpired(room.reportedAt, this.readingMaxAgeMs, now);
   }
 
   private isWarmRecord(room: RoomRecord): boolean {

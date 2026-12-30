@@ -52,6 +52,8 @@ class MockLoggerService extends LoggerService {
 // Mock Home Assistant client
 class MockHomeAssistantClient extends HomeAssistantClient {
   private mockStates = new Map<string, { state: string }>();
+  /** Age of every returned reading, for the staleness policy tests. */
+  public readingAgeMs = 0;
   private serviceCalls: Array<{
     entityId: string;
     service: string;
@@ -74,7 +76,7 @@ class MockHomeAssistantClient extends HomeAssistantClient {
       state: state.state,
       attributes: { unit_of_measurement: "°C" },
       lastChanged: new Date(),
-      lastUpdated: new Date(),
+      lastUpdated: new Date(Date.now() - this.readingAgeMs),
       getNumericState: () => parseFloat(state.state),
       isValidTemperature: function () {
         const temp = this.getNumericState();
@@ -359,5 +361,56 @@ describe("Individual HVAC Unit Cooling Control", () => {
       );
       expect(mockHvacOptions.systemMode).toBe(SystemMode.AUTO);
     });
+  });
+});
+
+describe("Cooling room-reading age policy (sensorStalenessMs)", () => {
+  setupTestLogging();
+
+  const BEDROOM = "climate.bedroom_ac";
+
+  /** Bedroom reads `state` at the given age; hall is hot, so the system cools. */
+  const bedroomCooled = async (
+    sensorStalenessMs: number,
+    state: string,
+    readingAgeMs: number,
+  ): Promise<boolean> => {
+    const client = new MockHomeAssistantClient();
+    client.readingAgeMs = readingAgeMs;
+    client.setMockState("sensor.bedroom_ac_temperature", state);
+    client.setMockState(BEDROOM, "off");
+    const machine = new HVACStateMachine(
+      {
+        ...mockHvacOptions,
+        sensorStalenessMs,
+        hvacEntities: [{ entityId: BEDROOM, enabled: true, defrost: false }],
+      },
+      client,
+    );
+    machine.start();
+    machine.send({
+      type: "UPDATE_CONDITIONS",
+      data: { indoorTemp: 27, outdoorTemp: 30, currentHour: 14, isWeekday: true },
+    });
+    machine.send({ type: "MODE_CHANGE", mode: HVACMode.COOL, temperature: 24 });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    machine.stop();
+    return client
+      .getServiceCalls()
+      .some((c) => JSON.stringify(c).includes('"cool"'));
+  };
+
+  test("an old cold reading is replaced by the hall when an age limit is set", async () => {
+    expect(await bedroomCooled(30 * 60_000, "20.0", 0)).toBe(false);
+    expect(await bedroomCooled(30 * 60_000, "20.0", 5 * 3600_000)).toBe(true);
+  });
+
+  test("0: an unchanged cold reading stays valid and keeps the unit off", async () => {
+    expect(await bedroomCooled(0, "20.0", 5 * 3600_000)).toBe(false);
+    expect(await bedroomCooled(0, "26.0", 5 * 3600_000)).toBe(true);
+  });
+
+  test("0: an unavailable reading uses the hall temperature", async () => {
+    expect(await bedroomCooled(0, "unavailable", 0)).toBe(true);
   });
 });

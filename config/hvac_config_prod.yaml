@@ -65,8 +65,9 @@ hvacOptions:
       outdoorMax: 15.0
     # Room readings are HA template sensors that mirror current_temperature of
     # the local (samsung_ac_local) climate entities.
-    # change_only accepts stale numeric readings but fails closed on
-    # unavailable/unknown/read-failure/HA-disconnect.
+    # change_only accepts unchanged numeric readings (age limit: see
+    # sensorStalenessMs) but fails closed on unavailable/unknown/read-failure/
+    # HA-disconnect.
     roomLimits:
       enabled: true
       stopAtOrAbove: 21.8
@@ -75,9 +76,6 @@ hvacOptions:
       # Require a continuous known below-resume period before release/rejoin.
       # Warm stops remain immediate.
       resumeStabilitySeconds: 600
-      # Idle AC sensors stop reporting; after 30 min without a report an idle
-      # (not heating) unit's reading stops blocking an automatic start.
-      staleMeasurementMinutes: 30
     defrost:
       enabled: true
       intervalHours: 2
@@ -109,7 +107,10 @@ hvacOptions:
     end: 22
 
   evaluationCacheMs: 100 # Cache evaluations for 100ms
-  sensorStalenessMs: 1800000 # 30 minutes - cooling: per-unit sensors older than this are replaced by the hall sensor (aligned with roomLimits.staleMeasurementMinutes)
+  # Room reading age limit, heating and cooling. 0 = no limit: the local AC
+  # integration polls every unit every 30 s, also while off, and becomes
+  # unavailable on failure, so an unchanged temperature is still current.
+  sensorStalenessMs: 0
 
   # Degraded-mode fault alerts (hall sensor, outdoor sensor, Home Assistant
   # connection) go through the Hermes home-assistant profile's Telegram route.
