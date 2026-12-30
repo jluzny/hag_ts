@@ -63,8 +63,8 @@ hvacOptions:
       indoorMax: 21.8
       outdoorMin: -5.0
       outdoorMax: 15.0
-    # Prepared for deployment, deliberately disabled until the five derived
-    # SmartThings sensor entities are re-verified read-only on the server.
+    # Room readings are HA template sensors that mirror current_temperature of
+    # the local (samsung_ac_local) climate entities.
     # change_only accepts stale numeric readings but fails closed on
     # unavailable/unknown/read-failure/HA-disconnect.
     roomLimits:
