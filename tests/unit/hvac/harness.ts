@@ -146,6 +146,13 @@ export class FakeHomeAssistantClient extends HomeAssistantClient {
   deferGetState = false;
   private gates = new Map<string, () => void>();
   /**
+   * Service calls keyed `${entityId}::${domain}.${service}` held in flight
+   * until released. Models a request that has already left the client: an
+   * abandoned batch does not cancel it.
+   */
+  deferServiceFor = new Set<string>();
+  private serviceGates = new Map<string, Array<() => void>>();
+  /**
    * When true, `climate.turn_off` acknowledgements block until
    * `releaseOffAck()`; used to prove the cooldown timestamp is sampled after
    * the acknowledgement, not before the batch.
@@ -229,6 +236,35 @@ export class FakeHomeAssistantClient extends HomeAssistantClient {
     return this.offGates.length;
   }
 
+  private async waitForServiceGate(
+    entityId: string,
+    serviceName: string,
+  ): Promise<void> {
+    const key = `${entityId}::${serviceName}`;
+    if (!this.deferServiceFor.has(key)) return;
+    this.deferServiceFor.delete(key);
+    await new Promise<void>((resolve) => {
+      const waiting = this.serviceGates.get(key) ?? [];
+      waiting.push(resolve);
+      this.serviceGates.set(key, waiting);
+    });
+  }
+
+  /** Unblock the held service call for one entity/service pair. */
+  releaseService(entityId: string, serviceName: string): void {
+    const key = `${entityId}::${serviceName}`;
+    const waiting = this.serviceGates.get(key) ?? [];
+    this.serviceGates.delete(key);
+    for (const resolve of waiting) resolve();
+  }
+
+  /** Number of service calls currently held in flight. */
+  pendingServiceCalls(): number {
+    let total = 0;
+    for (const waiting of this.serviceGates.values()) total += waiting.length;
+    return total;
+  }
+
   /** Number of `getState` calls currently blocked. */
   pendingGetState(): number {
     return this.gates.size;
@@ -259,6 +295,7 @@ export class FakeHomeAssistantClient extends HomeAssistantClient {
     // can invert, so the fake reproduces it.
     await raceSignal(this.getState(entityId, signal), signal);
     if (signal?.aborted) return;
+    await this.waitForServiceGate(entityId, serviceName);
     this.attempts.push({ entityId, service: serviceName });
     if (this.shouldFail(entityId, serviceName)) {
       throw new Error(`simulated HA failure for ${entityId}`);

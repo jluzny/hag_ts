@@ -28,6 +28,7 @@ import {
 } from "./sensor-health.ts";
 
 export type RoomCommandIntent = "none" | "heat" | "off";
+export type RoomModeObservationOutcome = "none" | "self-off" | "resumed";
 export type RoomFaultReason = "invalid" | "no-reading" | "silent";
 export type RoomReportingMode = "heartbeat" | "change_only";
 export type RoomAvailability =
@@ -63,6 +64,8 @@ export interface RoomLimitSignal {
   cooldownUntil?: string;
   lastDelivered?: "heat" | "cool" | "off";
   pendingOff: boolean;
+  /** Unit switched itself off while HAG expected heat (restartable after minimum-off). */
+  selfStopped?: boolean;
   decisionReason: string;
   /** Local time the current continuous below-resume window started. */
   resumeStableSince?: string;
@@ -106,6 +109,12 @@ interface RoomRecord extends RoomLimitSignal {
   observedMode?: string;
   /** True only after a delivered room-limit stop (continuation rejoin right). */
   roomLimitStopped?: boolean;
+  /**
+   * True after the unit observed `off` on its own while HAG expected heat
+   * (e.g. the windfree_sleep timer). Grants the continuation rejoin right and
+   * starts a minimum-off window; cleared by any HAG delivery or observed run.
+   */
+  selfStopped?: boolean;
   /**
    * Local time the current continuous below-resume window started. Cached reads
    * and timer ticks never move this anchor; only a real ingested observation,
@@ -780,6 +789,11 @@ export class RoomLimits {
     return !!this.rooms.get(entityId)?.roomLimitStopped;
   }
 
+  /** True when the unit switched itself off while HAG expected heat. */
+  wasSelfStopped(entityId: string): boolean {
+    return !!this.rooms.get(entityId)?.selfStopped;
+  }
+
   cooldownUntil(entityId: string): number | undefined {
     return this.rooms.get(entityId)?.cooldownUntilMs;
   }
@@ -806,6 +820,7 @@ export class RoomLimits {
     room.desired = "off";
     room.stoppedAt = now;
     room.roomLimitStopped = true;
+    room.selfStopped = false;
     room.cooldownUntilMs = now + this.minimumOffMs;
     room.decisionReason = `room-limit stop delivered; restart eligible at ${new Date(room.cooldownUntilMs).toISOString()}`;
   }
@@ -822,14 +837,50 @@ export class RoomLimits {
       "room-limit stop failed after retries; pending retry (no cooldown started)";
   }
 
-  noteHeatDelivered(entityId: string): void {
+  noteHeatDelivered(
+    entityId: string,
+    options: { superseded?: boolean } = {},
+  ): void {
     const room = this.rooms.get(entityId);
     if (!room) return;
     room.lastDelivered = "heat";
-    room.desired = "heat";
+    // A delivery recorded after a newer global off/defrost decision is kept
+    // for stop protection, but must not overwrite the newer off intent (a
+    // live off racing that off batch must not look like a self-off).
+    if (!options.superseded) room.desired = "heat";
     room.roomLimitStopped = false;
+    room.selfStopped = false;
     room.pendingOff = false;
     room.decisionReason = "room heating delivered";
+  }
+
+  /**
+   * Heat mode reached the device but the follow-up settings did not: the unit
+   * is no longer reliably `off`, so a later warm reading must still stop it.
+   * The room-limit rejoin right is kept (only a full delivery clears it).
+   */
+  noteHeatModeDelivered(
+    entityId: string,
+    options: { superseded?: boolean } = {},
+  ): void {
+    const room = this.rooms.get(entityId);
+    if (!room) return;
+    room.lastDelivered = undefined;
+    if (!options.superseded) room.desired = "heat";
+    room.selfStopped = false;
+    room.decisionReason =
+      "heat mode delivered (settings not confirmed); unit remains protected for stop";
+  }
+
+  /**
+   * An off command for a reason outside room limits (outdoor exclusion) is
+   * about to be sent: record HAG's off intent so a live `off` event racing the
+   * acknowledgement is not misclassified as a self-off.
+   */
+  noteExternalOffRequested(entityId: string): void {
+    const room = this.rooms.get(entityId);
+    if (!room) return;
+    room.desired = "none";
   }
 
   /** Off delivered for a reason that is not a room-limit stop (no cooldown). */
@@ -842,6 +893,7 @@ export class RoomLimits {
     room.retryAtMs = undefined;
     // Outdoor selection/global offs do not grant the in-band rejoin right.
     room.roomLimitStopped = false;
+    room.selfStopped = false;
     if (!room.inhibited) room.decisionReason = "stopped outside room limits";
   }
 
@@ -856,6 +908,7 @@ export class RoomLimits {
     room.lastDelivered = "cool";
     room.desired = "none";
     room.roomLimitStopped = false;
+    room.selfStopped = false;
     if (!room.inhibited) {
       room.decisionReason = "defrost cool delivered (not a room-limit stop)";
     }
@@ -875,21 +928,57 @@ export class RoomLimits {
     }
   }
 
-  noteObservedMode(entityId: string, mode: string): void {
+  noteObservedMode(
+    entityId: string,
+    mode: string,
+    now: number = this.now(),
+  ): RoomModeObservationOutcome {
     const room = this.rooms.get(entityId);
-    if (!room) return;
+    if (!room) return "none";
     room.observedMode = mode;
-    // A unit already running is not waiting for an otherwise allowed start:
-    // release only the conservative *startup* window, never a room-limit stop
-    // cooldown (that one is owned by the stop delivery timestamp).
-    if (
-      (mode === "heat" || mode === "cool") &&
-      !room.roomLimitStopped &&
-      room.cooldownUntilMs !== undefined
-    ) {
-      room.cooldownUntilMs = undefined;
-      room.decisionReason = "observed running on reconnect - startup minimum-off released";
+    if (mode === "off") {
+      // A unit HAG did not command off (no pending room-limit stop, no global/
+      // defrost/external stop intent) switched itself off, e.g. the
+      // windfree_sleep timer. Make it restartable after the minimum-off window
+      // instead of leaving lastDelivered "heat" forever.
+      if (
+        room.lastDelivered === "heat" &&
+        !room.pendingOff &&
+        room.desired === "heat"
+      ) {
+        room.lastDelivered = undefined;
+        room.selfStopped = true;
+        room.cooldownUntilMs = now + this.minimumOffMs;
+        room.decisionReason = `unit switched off by itself (not commanded by HAG); minimum-off started; restart eligible at ${new Date(room.cooldownUntilMs).toISOString()}`;
+        return "self-off";
+      }
+      return "none";
     }
+    // A unit already running is not waiting for an otherwise allowed start:
+    // release only the conservative *startup* / self-off window, never a
+    // room-limit stop cooldown (that one is owned by the stop delivery
+    // timestamp).
+    if (mode === "heat" || mode === "cool") {
+      const wasSelfStopped = !!room.selfStopped;
+      room.selfStopped = false;
+      // An observed heat after a brief false off restores the delivered-heat
+      // state so the unit is not treated as an un-driven room.
+      if (wasSelfStopped && mode === "heat") {
+        room.lastDelivered = "heat";
+      }
+      if (!room.roomLimitStopped && room.cooldownUntilMs !== undefined) {
+        room.cooldownUntilMs = undefined;
+        room.decisionReason = wasSelfStopped
+          ? "observed running again - self-off minimum-off released"
+          : "observed running on reconnect - startup minimum-off released";
+      } else if (wasSelfStopped) {
+        room.decisionReason = "observed running again after self-off";
+      }
+      // Only an observed heat restores heating ownership; an observed cool
+      // clears the self-off flag/cooldown like any other observed running mode.
+      if (wasSelfStopped && mode === "heat") return "resumed";
+    }
+    return "none";
   }
 
   noteObservedOff(entityId: string): void {
@@ -945,6 +1034,7 @@ export class RoomLimits {
         lastDelivered: room.lastDelivered,
         pendingOff: room.pendingOff,
         decisionReason: room.decisionReason,
+        selfStopped: room.selfStopped,
       };
     }
     return out;
@@ -991,6 +1081,7 @@ export class RoomLimits {
         pendingOff: room.pendingOff,
         observedMode: room.observedMode,
         decisionReason: room.decisionReason,
+        selfStopped: room.selfStopped,
       });
     }
     return { enabled: this.enabled, bypassed, rooms };

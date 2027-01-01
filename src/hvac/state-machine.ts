@@ -72,8 +72,9 @@ export type HVACEvent =
     }
   /**
    * Live climate-unit mode observation. Used to clear an off-dedupe account
-   * when a manual/device change turns the unit back on; it never establishes a
-   * new `off` account. The receive clock (not HA's timestamp) is authoritative.
+   * when a manual/device change turns the unit back on (it never establishes a
+   * new `off` account) and to detect a room-limit self-off. The receive clock
+   * (not HA's timestamp) is authoritative.
    */
   | {
       type: "UNIT_MODE_OBSERVED";
@@ -1618,11 +1619,14 @@ export function createHVACMachine(
 
   /**
    * Rooms allowed to rejoin an already-running hall cycle from the continuation
-   * path. Only a unit this feature stopped may rejoin there — a unit stopped by
-   * outdoor room selection is not given a new start by the continuation path.
+   * path. A unit this feature stopped, or one that switched itself off while
+   * HAG expected heat (e.g. its sleep timer), may rejoin there — a unit stopped
+   * by outdoor room selection is not given a new start by the continuation
+   * path.
    */
   const continuationRejoinAllowed = (entityId: string, now: number): boolean =>
-    roomLimits.wasRoomLimitStopped(entityId) &&
+    (roomLimits.wasRoomLimitStopped(entityId) ||
+      roomLimits.wasSelfStopped(entityId)) &&
     roomLimits.wantsHeat(entityId, now);
 
   /**
@@ -1704,6 +1708,21 @@ export function createHVACMachine(
       }
       return roomLimits.wantsHeat(entity.entityId, Date.now());
     };
+    // Follow-up settings steps only need the room to remain heat-eligible
+    // (mayHeat): a live `heat` observation during the batch restores
+    // lastDelivered="heat" (making wantsHeat false) but must not drop the
+    // temperature/preset writes of the already-started heat command.
+    const followUpValid = (entity: ConfiguredHvacEntity): boolean => {
+      if (signal.aborted || epoch !== commandEpoch) return false;
+      if (!roomLimitsActive(context)) return true;
+      if (
+        (roomEpoch.get(entity.entityId) ?? 0) !==
+        (roomEpochsAtDecision.get(entity.entityId) ?? 0)
+      ) {
+        return false;
+      }
+      return roomLimits.mayHeat(entity.entityId, Date.now());
+    };
 
     for (const entity of targets) {
       if (!stillValid(entity)) continue;
@@ -1718,7 +1737,7 @@ export function createHVACMachine(
           presetMode,
           logger,
           signal,
-          () => stillValid(entity),
+          () => followUpValid(entity),
         );
         if (outcome.modeDelivered) {
           // The mode reached the device: keep protection ownership even if a
@@ -1734,7 +1753,17 @@ export function createHVACMachine(
         }
         if (outcome.settingsDelivered) {
           fullyDelivered.push(entity);
-          if (roomLimits.enabled) roomLimits.noteHeatDelivered(entity.entityId);
+          if (roomLimits.enabled) {
+            roomLimits.noteHeatDelivered(entity.entityId, {
+              superseded: signal.aborted || epoch !== commandEpoch,
+            });
+          }
+        } else if (outcome.modeDelivered && roomLimits.enabled) {
+          // Mode heat reached the device but the settings did not: the unit is
+          // no longer reliably off, so a later warm reading can still stop it.
+          roomLimits.noteHeatModeDelivered(entity.entityId, {
+            superseded: signal.aborted || epoch !== commandEpoch,
+          });
         }
         if (outcome.modeDelivered) {
           logger.debug("✅ Heating entity controlled", {
@@ -1825,6 +1854,12 @@ export function createHVACMachine(
     // Nothing HAG started is excluded (or nothing is owned): no command at all.
     if (excluded.length === 0) return [];
 
+    // Record HAG's off intent before the stop is sent so a live `off` event
+    // racing the acknowledgement is not misclassified as a self-off.
+    for (const entity of excluded) {
+      roomLimits.noteExternalOffRequested(entity.entityId);
+    }
+
     logger.info(
       "🚪 [HVAC] Room selection no longer selects running units - stopping them",
       {
@@ -1855,6 +1890,10 @@ export function createHVACMachine(
       if (!failedEntities.includes(entity.entityId)) {
         heatingOwnedEntities.delete(entity.entityId);
         offLedger.noteDelivered(entity.entityId, "off", Date.now());
+        // An outdoor exclusion is not a room-limit stop: no cooldown and no
+        // continuation rejoin permission, but the room record must still
+        // reflect that the unit was commanded off.
+        roomLimits.noteExternalOff(entity.entityId);
       } else {
         // Unknown/failed fail-safe stop remains required; never dedupe it away.
         offLedger.noteOffFailed(entity.entityId);
@@ -1879,7 +1918,14 @@ export function createHVACMachine(
       } satisfies HVACContext,
       on: {
         UNIT_MODE_OBSERVED: {
-          actions: "observeUnitMode",
+          actions: [
+            "observeUnitMode",
+            // A self-off observation starts its minimum-off cooldown: re-arm
+            // the one-shot room-limits tick so the restart does not depend on
+            // an unrelated sensor event.
+            "scheduleRoomLimitsTick",
+            "armRoomLimitsTick",
+          ],
         },
         OFF_RETRY_REQUEST: {
           actions: ["cancelOffRetry", "armOffRetry"],
@@ -2375,6 +2421,15 @@ export function createHVACMachine(
          */
         reconcileRoomLimitsIdle: async ({ context, self }) => {
           if (!roomLimitsActive(context) || !haClient) return;
+          // Only enqueue a batch when there is something to reconcile: an
+          // unconditional no-op batch is a phantom outstanding non-off batch
+          // that makes the next global off mark every unit ambiguous.
+          const now = Date.now();
+          const anyWarmStop = hvacOptions.hvacEntities.some(
+            (entity) =>
+              entity.enabled && roomLimits.wantsStop(entity.entityId, now),
+          );
+          if (!commandQueue.hasOutstanding() && !anyWarmStop) return;
           const epoch = commandEpoch;
           await commandQueue.run(async (signal) => {
             if (signal.aborted || epoch !== commandEpoch) return;
@@ -2559,7 +2614,9 @@ export function createHVACMachine(
         /**
          * Live unit-mode observation: clear (never establish) the off account
          * on a manual/device heat/cool change. Also keeps the room-limit
-         * observed mode fresh for reconnect/startup logic.
+         * observed mode fresh, classifies a self-off (releasing managed
+         * ownership) and restores ownership when the unit is observed running
+         * again after a brief false off.
          */
         observeUnitMode: ({ event }) => {
           if (event.type !== "UNIT_MODE_OBSERVED") return;
@@ -2570,7 +2627,35 @@ export function createHVACMachine(
           // PH1: delivery and live observations are ordered by the same local
           // receive clock. HA's own timestamps may be skewed and are ignored.
           offLedger.noteObserved(event.entityId, event.mode, Date.now());
-          roomLimits.noteObservedMode(event.entityId, event.mode);
+          const observation = roomLimits.noteObservedMode(
+            event.entityId,
+            event.mode,
+          );
+          // Only a classified self-off means the unit is no longer heating and
+          // releases managed ownership; an observed heat after a brief
+          // false off restores the ownership the self-off released.
+          if (observation === "self-off") {
+            heatingOwnedEntities.delete(event.entityId);
+            const cooldownUntil = roomLimits.cooldownUntil(event.entityId);
+            logger.info(
+              "🔌 Unit switched off by itself - restartable after minimum-off",
+              {
+                entityId: event.entityId,
+                mode: event.mode,
+                cooldownUntil:
+                  cooldownUntil !== undefined
+                    ? new Date(cooldownUntil).toISOString()
+                    : undefined,
+                minimumOffSeconds: roomLimits.minimumOffMs / 1000,
+              },
+            );
+          } else if (observation === "resumed") {
+            heatingOwnedEntities.add(event.entityId);
+            logger.info(
+              "🔌 Unit observed running again after self-off - managed heating ownership restored",
+              { entityId: event.entityId, mode: event.mode },
+            );
+          }
         },
 
         recordObservedUnits: assign(({ context, event }) => {
@@ -2641,6 +2726,23 @@ export function createHVACMachine(
          */
         reconcileRoomLimitsContinuation: async ({ context, self }) => {
           if (!roomLimitsActive(context) || !haClient) return;
+          // Same phantom-batch guard as the idle reconciliation: enqueue only
+          // when a room needs a warm stop, a previous batch is still in flight
+          // (its delivery may change what needs stopping), or a room can
+          // actually rejoin the running hall cycle.
+          const now = Date.now();
+          const anyWarmStop = hvacOptions.hvacEntities.some(
+            (entity) =>
+              entity.enabled && roomLimits.wantsStop(entity.entityId, now),
+          );
+          if (
+            !commandQueue.hasOutstanding() &&
+            !anyWarmStop &&
+            selectRoomHeatTargets(context, { allowContinuationRejoin: true })
+              .length === 0
+          ) {
+            return;
+          }
           const epoch = commandEpoch;
           const roomEpochsAtDecision = new Map(
             roomLimits.entityIds().map((id) => [id, roomEpoch.get(id) ?? 0]),
@@ -2760,6 +2862,11 @@ export function createHVACMachine(
                   "🚪 [HVAC] Room selection no longer selects running units - stopping them",
                   { excludedUnits: excluded.map((entity) => entity.entityId) },
                 );
+                // Record HAG's off intent before the stop is sent so a live
+                // `off` event racing the acknowledgement is not a self-off.
+                for (const entity of excluded) {
+                  roomLimits.noteExternalOffRequested(entity.entityId);
+                }
                 const failed = await sendOffBatch(
                   haClient,
                   logger,

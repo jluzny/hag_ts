@@ -13,9 +13,12 @@ import { HVACMode } from "../../../src/types/common.ts";
 import {
   BASE_DATE,
   BEDROOM,
+  BEDROOM_SENSOR,
   DISABLED,
+  DISABLED_SENSOR,
   Harness,
   LIVING_ROOM,
+  LIVING_ROOM_SENSOR,
   flush,
   makeOptions,
   waitUntil,
@@ -51,6 +54,75 @@ const offCalls = (h: Harness): string[] =>
   h.ha.calls
     .filter((call) => call.service === "climate.turn_off")
     .map((call) => call.entityId);
+
+const roomEntities = [
+  {
+    entityId: LIVING_ROOM,
+    enabled: true,
+    defrost: false,
+    heatingTemperatureSensor: LIVING_ROOM_SENSOR,
+  },
+  {
+    entityId: BEDROOM,
+    enabled: true,
+    defrost: false,
+    heatingTemperatureSensor: BEDROOM_SENSOR,
+  },
+  {
+    entityId: DISABLED,
+    enabled: false,
+    defrost: false,
+    heatingTemperatureSensor: DISABLED_SENSOR,
+  },
+];
+
+/** Production-like options with room limits AND off deduplication enabled. */
+const roomDedupeOptions = (
+  overrides: Partial<HvacOptions> = {},
+  roomLimits: Partial<
+    NonNullable<HvacOptions["heating"]["roomLimits"]>
+  > = {},
+): HvacOptions => {
+  const base = makeOptions();
+  const heating: HvacOptions["heating"] = {
+    ...base.heating,
+    roomLimits: {
+      enabled: true,
+      stopAtOrAbove: 21.3,
+      resumeAtOrBelow: 20.7,
+      minimumOffSeconds: 600,
+      ...roomLimits,
+    },
+  };
+  delete (heating as { defrost?: unknown }).defrost;
+  return makeOptions({
+    hvacEntities: roomEntities,
+    heating,
+    offCommandDeduplication: true,
+    ...overrides,
+  });
+};
+
+const roomSnapshot = (
+  values: Record<string, number>,
+  reportedAt: number,
+) =>
+  Object.entries(values).map(([entityId, value]) => ({
+    entityId,
+    sensorId:
+      entityId === LIVING_ROOM ? LIVING_ROOM_SENSOR : BEDROOM_SENSOR,
+    rawState: String(value),
+    reportedAt,
+    hasReading: true,
+  }));
+
+const noCommandAfterLastOff = (h: Harness): boolean => {
+  const lastOff = h.ha.wire
+    .map((call) => call.service)
+    .lastIndexOf("climate.turn_off");
+  if (lastOff < 0) return false;
+  return h.ha.wire.slice(lastOff + 1).length === 0;
+};
 
 describe("Off deduplication - repeated global offs", () => {
   test("repeated outside-hours evaluations send one off per enabled unit", async () => {
@@ -298,6 +370,192 @@ describe("Off deduplication - reliable observations and retries", () => {
     // The manual override guard wins over the outside-hours off; no new off is
     // sent for either unit.
     expect(offCalls(h)).toEqual([LIVING_ROOM, BEDROOM]);
+  });
+});
+
+describe("Off deduplication - room-limits reconcile does not defeat off dedupe", () => {
+  test("repeated cool room readings outside active hours send no more offs", async () => {
+    const h = harness(
+      roomDedupeOptions({
+        activeHours: { start: 8, startWeekday: 8, end: 9 },
+      }),
+    );
+    h.sendConditions(21.5, 5.0);
+    await flush();
+    expect(offCalls(h)).toEqual([LIVING_ROOM, BEDROOM]);
+
+    for (let round = 1; round <= 3; round++) {
+      h.sendRoomReadings(
+        roomSnapshot(
+          { [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 },
+          Date.now() + round,
+        ),
+      );
+      await flush();
+    }
+
+    expect(offCalls(h)).toEqual([LIVING_ROOM, BEDROOM]);
+  });
+
+  test("ROOM_READINGS evaluate:false followed immediately by UPDATE_CONDITIONS sends no more offs", async () => {
+    const h = harness(
+      roomDedupeOptions({
+        activeHours: { start: 8, startWeekday: 8, end: 9 },
+      }),
+    );
+    h.sendConditions(21.5, 5.0);
+    await flush();
+    expect(offCalls(h)).toEqual([LIVING_ROOM, BEDROOM]);
+
+    for (let round = 1; round <= 3; round++) {
+      h.sendRoomReadings(
+        roomSnapshot(
+          { [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 },
+          Date.now() + round,
+        ),
+        false,
+      );
+      // Sensor-recovery path: the evaluate:false snapshot is immediately
+      // followed by the conditions event.
+      h.sendConditions(21.5, 5.0);
+      await flush();
+    }
+
+    expect(offCalls(h)).toEqual([LIVING_ROOM, BEDROOM]);
+  });
+
+  test("a reading followed immediately by a global off in a continuing cycle commands only units not already off", async () => {
+    const h = harness(roomDedupeOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    h.advance(600_000);
+    await flush();
+    expect(h.ha.servicesFor(LIVING_ROOM)).toContain("climate.set_hvac_mode");
+    expect(h.ha.servicesFor(BEDROOM)).toContain("climate.set_hvac_mode");
+
+    // Living room stopped by room limits: reliably off (dedupe account).
+    h.reportRoom(LIVING_ROOM, 22.0);
+    await flush();
+    expect(offCalls(h)).toEqual([LIVING_ROOM]);
+
+    // Hall in its hysteresis band: continuing cycle.
+    h.sendConditions(21.5, 5.0);
+    await flush();
+
+    // A room reading with nothing to do, followed immediately by a global off.
+    h.reportRooms({ [LIVING_ROOM]: 21.0, [BEDROOM]: 21.0 });
+    h.sendConditions(22.0, 5.0);
+    await flush();
+
+    // Only the bedroom was not reliably off.
+    expect(offCalls(h)).toEqual([LIVING_ROOM, BEDROOM]);
+  });
+
+  test("a heat batch in flight when the global off arrives still sends off to every enabled unit", async () => {
+    const h = harness(roomDedupeOptions());
+    h.sendReconnected([
+      { entityId: LIVING_ROOM, state: "off" },
+      { entityId: BEDROOM, state: "off" },
+    ]);
+    await flush();
+    expect(offCalls(h)).toEqual([]);
+
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    await flush();
+    h.advance(600_000); // startup minimum-off elapsed
+    await flush();
+
+    h.ha.deferGetState = true;
+    h.sendConditions(21.0, 5.0); // cold hall: heat batch starts
+    await waitUntil(() => h.ha.pendingGetState() > 0);
+
+    h.sendConditions(22.0, 5.0); // global off while the heat batch is in flight
+    await waitUntil(() => offCalls(h).length >= 2);
+
+    expect(offCalls(h)).toEqual([LIVING_ROOM, BEDROOM]);
+    expect(offCalls(h)).not.toContain(DISABLED);
+    expect(noCommandAfterLastOff(h)).toBe(true);
+    h.ha.releaseGetState();
+    await flush();
+  });
+
+  test("a cool batch in flight when the global off arrives still sends off to every enabled unit", async () => {
+    const h = harness(roomDedupeOptions());
+    h.sendReconnected([
+      { entityId: LIVING_ROOM, state: "off" },
+      { entityId: BEDROOM, state: "off" },
+    ]);
+    await flush();
+    expect(offCalls(h)).toEqual([]);
+
+    h.ha.deferGetState = true;
+    h.sendConditions(24.0, 20.0); // cooling demand: cool batch starts
+    await waitUntil(() => h.ha.pendingGetState() > 0);
+
+    h.sendConditions(22.0, 20.0); // global off while the cool batch is in flight
+    await waitUntil(() => offCalls(h).length >= 2);
+
+    expect(offCalls(h)).toEqual([LIVING_ROOM, BEDROOM]);
+    expect(noCommandAfterLastOff(h)).toBe(true);
+    h.ha.releaseGetState();
+    await flush();
+  });
+
+  test("a cooling batch queued behind a blocked one sends nothing after a global off", async () => {
+    const h = harness(roomDedupeOptions());
+    h.sendReconnected([
+      { entityId: LIVING_ROOM, state: "off" },
+      { entityId: BEDROOM, state: "off" },
+    ]);
+    await flush();
+
+    h.ha.deferGetState = true;
+    h.sendConditions(24.0, 20.0); // blocked cooling batch
+    await waitUntil(() => h.ha.pendingGetState() > 0);
+    h.sendConditions(24.5, 20.0); // second cooling batch queued behind it
+    await flush();
+    expect(h.ha.attemptsFor(LIVING_ROOM, "climate.set_hvac_mode")).toBe(0);
+
+    h.sendConditions(22.0, 20.0); // global off supersedes both
+    await waitUntil(() => offCalls(h).length >= 2);
+    h.ha.releaseGetState();
+    await flush();
+
+    expect(offCalls(h)).toEqual([LIVING_ROOM, BEDROOM]);
+    expect(h.ha.wire.some((call) => call.service === "climate.set_hvac_mode")).toBe(
+      false,
+    );
+    expect(noCommandAfterLastOff(h)).toBe(true);
+  });
+});
+
+describe("Off deduplication - live observation and heating ownership", () => {
+  test("a live off with room limits off does not release heating ownership", async () => {
+    const options = makeOptions({ offCommandDeduplication: true });
+    options.heating.rules = [
+      {
+        conditions: { outdoorTemp: { gt: 10 } },
+        actions: { includeUnits: [LIVING_ROOM] },
+      },
+    ];
+    const h = harness(options);
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    expect(h.ha.servicesFor(BEDROOM)).toContain("climate.set_hvac_mode");
+
+    // Live off then heat flicker: without room limits there is no self-off
+    // classification, so the room-selection ownership must stay intact.
+    h.sendUnitMode(BEDROOM, "off");
+    await flush();
+    h.sendUnitMode(BEDROOM, "heat");
+    await flush();
+
+    h.sendConditions(21.5, 11.0); // continuation: outdoor exclusion
+    await flush();
+    expect(
+      offCalls(h).filter((entityId) => entityId === BEDROOM),
+    ).toEqual([BEDROOM]);
   });
 });
 

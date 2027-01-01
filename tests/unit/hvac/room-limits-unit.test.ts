@@ -262,6 +262,178 @@ describe("RoomLimits - cooldown only after delivered off", () => {
   });
 });
 
+describe("RoomLimits - self-off observation", () => {
+  const ENTITY = "climate.living_room_ac";
+
+  const seedDeliveredHeat = (tracker: RoomLimits, now: { value: number }) => {
+    tracker.ingest(
+      reading(ENTITY, SENSOR_LIVING, "20.0", now.value + 1),
+    );
+    tracker.noteHeatDelivered(ENTITY);
+  };
+
+  test("an off observed while HAG expected heat is a self-off with minimum-off", () => {
+    const now = { value: 1_000 };
+    const tracker = makeTracker(options(), now);
+    seedDeliveredHeat(tracker, now);
+
+    expect(tracker.noteObservedMode(ENTITY, "off", 2_000)).toBe("self-off");
+
+    expect(tracker.wasSelfStopped(ENTITY)).toBe(true);
+    expect(tracker.summary()[ENTITY].lastDelivered).toBeUndefined();
+    expect(tracker.cooldownUntil(ENTITY)).toBe(2_000 + 600_000);
+    expect(tracker.wantsHeat(ENTITY, 2_000)).toBe(false);
+    expect(tracker.wantsHeat(ENTITY, 2_000 + 600_000)).toBe(true);
+  });
+
+  test("HAG's own pending room-limit stop is not a self-off", () => {
+    const now = { value: 1_000 };
+    const tracker = makeTracker(options(), now);
+    seedDeliveredHeat(tracker, now);
+
+    tracker.noteStopRequested(ENTITY);
+    expect(tracker.noteObservedMode(ENTITY, "off", 2_000)).toBe("none");
+
+    expect(tracker.wasSelfStopped(ENTITY)).toBe(false);
+    expect(tracker.cooldownUntil(ENTITY)).toBeUndefined();
+    expect(tracker.summary()[ENTITY].lastDelivered).toBe("heat");
+  });
+
+  test("a global/defrost stop intent is not a self-off", () => {
+    const now = { value: 1_000 };
+    const tracker = makeTracker(options(), now);
+    seedDeliveredHeat(tracker, now);
+
+    tracker.noteGlobalOff();
+    expect(tracker.noteObservedMode(ENTITY, "off", 2_000)).toBe("none");
+
+    expect(tracker.wasSelfStopped(ENTITY)).toBe(false);
+    expect(tracker.cooldownUntil(ENTITY)).toBeUndefined();
+    expect(tracker.summary()[ENTITY].lastDelivered).toBe("heat");
+  });
+
+  test("an external exclusion stop request blocks self-off classification", () => {
+    const now = { value: 1_000 };
+    const tracker = makeTracker(options(), now);
+    seedDeliveredHeat(tracker, now);
+
+    tracker.noteExternalOffRequested(ENTITY);
+    expect(tracker.noteObservedMode(ENTITY, "off", 2_000)).toBe("none");
+
+    expect(tracker.wasSelfStopped(ENTITY)).toBe(false);
+    expect(tracker.cooldownUntil(ENTITY)).toBeUndefined();
+    expect(tracker.summary()[ENTITY].lastDelivered).toBe("heat");
+  });
+
+  test("unavailable/unknown observations are ignored", () => {
+    const now = { value: 1_000 };
+    const tracker = makeTracker(options(), now);
+    seedDeliveredHeat(tracker, now);
+
+    tracker.noteObservedMode(ENTITY, "unavailable", 2_000);
+    tracker.noteObservedMode(ENTITY, "unknown", 2_100);
+
+    expect(tracker.wasSelfStopped(ENTITY)).toBe(false);
+    expect(tracker.cooldownUntil(ENTITY)).toBeUndefined();
+    expect(tracker.summary()[ENTITY].lastDelivered).toBe("heat");
+  });
+
+  test("an observed heat/cool clears the self-off flag and releases its cooldown", () => {
+    for (const observed of ["heat", "cool"]) {
+      const now = { value: 1_000 };
+      const tracker = makeTracker(options(), now);
+      seedDeliveredHeat(tracker, now);
+      tracker.noteObservedMode(ENTITY, "off", 2_000);
+
+      expect(tracker.noteObservedMode(ENTITY, observed, 2_100)).toBe(
+        observed === "heat" ? "resumed" : "none",
+      );
+
+      expect(tracker.wasSelfStopped(ENTITY)).toBe(false);
+      expect(tracker.cooldownUntil(ENTITY)).toBeUndefined();
+      if (observed === "heat") {
+        expect(tracker.summary()[ENTITY].lastDelivered).toBe("heat");
+      } else {
+        expect(tracker.summary()[ENTITY].lastDelivered).toBeUndefined();
+      }
+    }
+  });
+
+  test("an observed heat without a preceding self-off is not reported as resumed", () => {
+    const now = { value: 1_000 };
+    const tracker = makeTracker(options(), now);
+    tracker.ingest(reading(ENTITY, SENSOR_LIVING, "20.0", 1_001));
+    expect(tracker.noteObservedMode(ENTITY, "heat", 2_000)).toBe("none");
+  });
+
+  test("a superseded heat delivery keeps the newer off intent", () => {
+    const now = { value: 1_000 };
+    const tracker = makeTracker(options(), now);
+    seedDeliveredHeat(tracker, now);
+    tracker.noteGlobalOff();
+
+    tracker.noteHeatDelivered(ENTITY, { superseded: true });
+    expect(tracker.summary()[ENTITY].lastDelivered).toBe("heat");
+
+    // The live off racing the newer global off is still not a self-off.
+    expect(tracker.noteObservedMode(ENTITY, "off", 2_000)).toBe("none");
+    expect(tracker.wasSelfStopped(ENTITY)).toBe(false);
+  });
+
+  test("a superseded heat mode delivery keeps the newer off intent", () => {
+    const now = { value: 1_000 };
+    const tracker = makeTracker(options(), now);
+    seedDeliveredHeat(tracker, now);
+    tracker.noteGlobalOff();
+
+    tracker.noteHeatModeDelivered(ENTITY, { superseded: true });
+    expect(tracker.summary()[ENTITY].lastDelivered).toBeUndefined();
+    expect(tracker.noteObservedMode(ENTITY, "off", 2_000)).toBe("none");
+  });
+
+  test("every HAG delivery clears the self-off flag", () => {
+    const deliveries: Array<[string, (tracker: RoomLimits) => void]> = [
+      ["noteHeatDelivered", (t) => t.noteHeatDelivered(ENTITY)],
+      ["noteHeatModeDelivered", (t) => t.noteHeatModeDelivered(ENTITY)],
+      ["noteOffDelivered", (t) => t.noteOffDelivered(ENTITY, 3_000)],
+      ["noteExternalOff", (t) => t.noteExternalOff(ENTITY)],
+      ["noteExternalCool", (t) => t.noteExternalCool(ENTITY)],
+    ];
+    for (const [, deliver] of deliveries) {
+      const now = { value: 1_000 };
+      const tracker = makeTracker(options(), now);
+      seedDeliveredHeat(tracker, now);
+      tracker.noteObservedMode(ENTITY, "off", 2_000);
+      expect(tracker.wasSelfStopped(ENTITY)).toBe(true);
+
+      deliver(tracker);
+      expect(tracker.wasSelfStopped(ENTITY)).toBe(false);
+    }
+  });
+
+  test("noteHeatModeDelivered makes the room stoppable but keeps the rejoin right", () => {
+    const now = { value: 1_000 };
+    const tracker = makeTracker(options(), now);
+    tracker.ingest(reading(ENTITY, SENSOR_LIVING, "20.0", 1_001));
+    // Earlier delivered room-limit stop, then a restart whose settings failed.
+    now.value = 1_500;
+    tracker.noteStopRequested(ENTITY);
+    tracker.noteOffDelivered(ENTITY, 1_500);
+    expect(tracker.wasRoomLimitStopped(ENTITY)).toBe(true);
+
+    tracker.noteHeatModeDelivered(ENTITY);
+
+    expect(tracker.summary()[ENTITY].lastDelivered).toBeUndefined();
+    expect(tracker.wasRoomLimitStopped(ENTITY)).toBe(true);
+    expect(tracker.wasSelfStopped(ENTITY)).toBe(false);
+
+    // A warm reading now wants an explicit stop (lastDelivered is not "off").
+    now.value = 1_600;
+    tracker.ingest(reading(ENTITY, SENSOR_LIVING, "22.0", 1_600));
+    expect(tracker.wantsStop(ENTITY, 1_600)).toBe(true);
+  });
+});
+
 describe("RoomLimits - continuous below-resume stability", () => {
   const status = (tracker: RoomLimits) =>
     tracker.status().rooms.find(

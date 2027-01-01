@@ -62,7 +62,13 @@ interface ProdConfig {
     };
     sensorStalenessMs?: number;
     notificationGraceMinutes?: number;
-    hvacEntities: Array<{ entityId: string; enabled: boolean; defrost: boolean }>;
+    temperatureCalibration?: Record<string, number>;
+    hvacEntities: Array<{
+      entityId: string;
+      enabled: boolean;
+      defrost: boolean;
+      temperatureCorrection?: number;
+    }>;
     heating: {
       temperature: number;
       presetMode: string;
@@ -150,6 +156,28 @@ describe("committed production config states the intended settings", () => {
     expect(roomLimits?.resumeStabilitySeconds).toBe(600);
   });
 
+  test("the living room setpoint offset and room calibration are committed", () => {
+    const livingRoom = parsed.hvacOptions.hvacEntities.find(
+      (unit) => unit.entityId === "climate.living_room_ac",
+    );
+    expect(livingRoom?.temperatureCorrection).toBe(1.0);
+    expect(
+      parsed.hvacOptions.hvacEntities
+        .filter((unit) => unit.temperatureCorrection !== undefined)
+        .map((unit) => unit.entityId),
+    ).toEqual(["climate.living_room_ac"]);
+    expect(
+      parsed.hvacOptions.temperatureCalibration?.[
+        "sensor.living_room_ac_temperature"
+      ],
+    ).toBe(-2.0);
+    expect(
+      parsed.hvacOptions.temperatureCalibration?.[
+        "sensor.1st_floor_hall_multisensor_temperature"
+      ],
+    ).toBe(0.8);
+  });
+
   test("the tracked production config contains no token-shaped literal", () => {
     for (const pattern of SECRET_PATTERNS) {
       expect(PROD_CONFIG).not.toMatch(pattern);
@@ -171,6 +199,11 @@ describe("the committed production config loads through the real ConfigLoader", 
     expect(
       settings.hvacOptions.heating.roomLimits?.resumeStabilitySeconds,
     ).toBe(600);
+    expect(
+      settings.hvacOptions.hvacEntities.find(
+        (unit) => unit.entityId === "climate.living_room_ac",
+      )?.temperatureCorrection,
+    ).toBe(1.0);
     expect(settings.hvacOptions.alerts?.telegram?.enabled).toBe(true);
     expect(settings.hvacOptions.alerts?.telegram?.botToken).toBe(
       FAKE_TELEGRAM_TOKEN,

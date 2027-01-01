@@ -538,7 +538,9 @@ export class HVACController {
     // Setup Home Assistant event filtering for temperature sensors
     this.setupSensorsEventHandling(sensors);
     // Live climate-mode observations clear the opt-in off-dedupe account on a
-    // manual/device heat/cool change; they never fabricate an off account.
+    // manual/device heat/cool change (never fabricating an off account) and
+    // let room limits detect a unit switching itself off; enabled when either
+    // feature runs.
     this.setupUnitModeEventHandling();
 
     // Subscribe HVAC domain actor to event bus
@@ -811,14 +813,19 @@ export class HVACController {
   }
 
   /**
-   * Setup live climate-unit mode observation for off deduplication.
+   * Setup live climate-unit mode observation.
    *
-   * Only enabled units are observed, and only when the opt-in feature is on.
-   * A live state may clear an existing off account (manual/device heat/cool)
-   * but it is never used to establish a new off account.
+   * Only enabled units are observed, when either off deduplication or room
+   * limits is enabled: off dedupe clears its account on a manual/device
+   * heat/cool change, and room limits detect a unit switching itself off
+   * (e.g. its sleep timer) from the live `off` observation. A live state may
+   * clear an existing off account but it is never used to fabricate one.
    */
   private setupUnitModeEventHandling(): void {
-    if (!this.hvacOptions.offCommandDeduplication) return;
+    const roomLimitsEnabled = !!this.hvacOptions.heating.roomLimits?.enabled;
+    if (!this.hvacOptions.offCommandDeduplication && !roomLimitsEnabled) {
+      return;
+    }
     const unitIds = new Set(
       this.hvacOptions.hvacEntities
         .filter((entity) => entity.enabled)
@@ -838,7 +845,7 @@ export class HVACController {
       },
     );
     this.logger.info(
-      "📡 Live climate-unit mode observation enabled for off deduplication",
+      "📡 Live climate-unit mode observation enabled for off deduplication/room limits",
       { units: [...unitIds] },
     );
   }

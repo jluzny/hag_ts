@@ -696,6 +696,666 @@ describe("Room limits - cooldown and rejoin provenance", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Self-off observation (unit sleep timer) and HAG-own off races
+// ---------------------------------------------------------------------------
+
+describe("Room limits - self-off observation", () => {
+  test("a self-off on the ordinary hall start path restarts after the minimum-off", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(heatWrites(h, LIVING_ROOM).length).toBe(3);
+
+    // The unit switches itself off (e.g. windfree_sleep timer).
+    h.sendUnitMode(LIVING_ROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(LIVING_ROOM)).toBe(true);
+
+    // Inside the minimum-off window: no restart yet.
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    expect(heatWrites(h, LIVING_ROOM).length).toBe(3);
+
+    h.advance(600_000);
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    expect(heatWrites(h, LIVING_ROOM).length).toBe(6);
+  });
+
+  test("a self-off in the hall hysteresis band rejoins the active cycle after the minimum-off", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(3);
+
+    h.sendConditions(21.5, 5.0); // hall in band: continuation
+    await flush();
+    h.sendUnitMode(BEDROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(true);
+
+    h.sendConditions(21.5, 5.0);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(3);
+
+    h.advance(600_000);
+    h.sendConditions(21.5, 5.0);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(6);
+  });
+
+  test("a live self-off releases managed heating ownership (no defrost evidence)", async () => {
+    const base = roomOptions({ defrost: true });
+    const options = makeOptions({
+      hvacEntities: [
+        {
+          entityId: LIVING_ROOM,
+          enabled: true,
+          defrost: true,
+          heatingTemperatureSensor: LIVING_ROOM_SENSOR,
+        },
+      ],
+      heating: base.heating,
+    });
+    const h = harness(options);
+    h.reportRoom(LIVING_ROOM, 20.0);
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(h.ha.servicesFor(LIVING_ROOM)).toContain("climate.set_hvac_mode");
+
+    h.sendUnitMode(LIVING_ROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(LIVING_ROOM)).toBe(true);
+
+    h.sendConditions(21.0, -1.0); // defrost territory + hall demand
+    await flush();
+    expect(h.state).not.toBe("defrosting");
+  });
+
+  test("HAG's own room-limit off racing the live off event is not a self-off", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+
+    h.ha.deferOffAck = true;
+    h.reportRoom(BEDROOM, 22.0);
+    await waitUntil(() => h.ha.pendingOffAcks() > 0);
+    // The device's live `off` state arrives before HAG's acknowledgement.
+    h.sendUnitMode(BEDROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(false);
+    expect(
+      h.roomLimits.status().rooms.find((room) => room.entityId === BEDROOM)
+        ?.pendingOff,
+    ).toBe(true);
+
+    const acknowledgedAt = Date.now();
+    h.ha.releaseOffAck();
+    await flush();
+    const room = h.roomLimits
+      .status()
+      .rooms.find((entry) => entry.entityId === BEDROOM);
+    expect(room?.lastDelivered).toBe("off");
+    expect(room?.selfStopped).toBeFalsy();
+    expect(h.roomLimits.wasRoomLimitStopped(BEDROOM)).toBe(true);
+    expect(
+      new Date(room?.cooldownUntil as string).getTime(),
+    ).toBeGreaterThanOrEqual(acknowledgedAt + 600_000);
+  });
+
+  test("HAG's own global off racing the live off event is not a self-off", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+
+    h.ha.deferOffAck = true;
+    const cooldownBefore = h.roomLimits.cooldownUntil(LIVING_ROOM);
+    h.sendConditions(22.0, 5.0); // hall stop threshold: global off
+    await waitUntil(() => h.ha.pendingOffAcks() > 0);
+    h.sendUnitMode(LIVING_ROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(LIVING_ROOM)).toBe(false);
+    // No self-off minimum-off was started by the raced live event.
+    expect(h.roomLimits.cooldownUntil(LIVING_ROOM) ?? null).toBe(
+      cooldownBefore ?? null,
+    );
+
+    h.ha.releaseOffAck();
+    await flush();
+    const room = h.roomLimits
+      .status()
+      .rooms.find((entry) => entry.entityId === LIVING_ROOM);
+    expect(room?.lastDelivered).toBe("off");
+    expect(room?.selfStopped).toBeFalsy();
+  });
+
+  test("a global off during the last heat settings call does not turn the live off into a self-off", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+
+    h.reportRoom(BEDROOM, 22.0);
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+    h.sendConditions(21.5, 5.0);
+    h.reportRoom(BEDROOM, 20.6);
+    await flush();
+
+    // Hold the restart at its final settings service call, then send a global
+    // off: the in-flight call still completes after the newer off decision.
+    h.ha.deferServiceFor.add(`${BEDROOM}::climate.set_preset_mode`);
+    h.advance(600_000);
+    await waitUntil(() => h.ha.pendingServiceCalls() > 0);
+
+    h.ha.deferOffAck = true;
+    h.sendConditions(22.0, 5.0);
+    h.ha.releaseService(BEDROOM, "climate.set_preset_mode");
+    await waitUntil(() => h.ha.pendingOffAcks() > 0);
+
+    // The live off arrives before the global off acknowledgement.
+    h.sendUnitMode(BEDROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(false);
+
+    h.ha.releaseOffAck();
+    await flush();
+    expect(
+      h.roomLimits
+        .status()
+        .rooms.find((entry) => entry.entityId === BEDROOM)?.lastDelivered,
+    ).toBe("off");
+    expect(turnOffs(h, BEDROOM)).toBe(2);
+  });
+
+  test("a brief false off cleared by an observed heat is not left self-stopped", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(heatWrites(h, LIVING_ROOM).length).toBe(3);
+
+    h.sendUnitMode(LIVING_ROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(LIVING_ROOM)).toBe(true);
+    h.sendUnitMode(LIVING_ROOM, "heat");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(LIVING_ROOM)).toBe(false);
+    expect(h.roomLimits.cooldownUntil(LIVING_ROOM)).toBeUndefined();
+
+    // Not a self-stopped room any more: the band continuation does not rejoin.
+    h.sendConditions(21.5, 5.0);
+    await flush();
+    expect(heatWrites(h, LIVING_ROOM).length).toBe(3);
+  });
+
+  for (const heldService of [
+    "climate.set_hvac_mode",
+    "climate.set_temperature",
+  ] as const) {
+    test(`a live heat during a self-off restart held at ${heldService} still sends all heat writes`, async () => {
+      const h = harness(roomOptions());
+      h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+      h.sendConditions(21.0, 5.0);
+      await flush();
+      advanceStartup(h);
+      await flush();
+      expect(heatWrites(h, BEDROOM).length).toBe(3);
+
+      h.sendConditions(21.5, 5.0); // hall band continuation
+      await flush();
+      h.sendUnitMode(BEDROOM, "off");
+      await flush();
+      expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(true);
+
+      h.ha.deferServiceFor.add(`${BEDROOM}::${heldService}`);
+      h.advance(600_000); // minimum-off tick restarts the room
+      await waitUntil(() => h.ha.pendingServiceCalls() > 0);
+
+      // The unit reports heat while HAG is still sending the restart.
+      h.sendUnitMode(BEDROOM, "heat");
+      await flush();
+      expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(false);
+
+      h.ha.releaseService(BEDROOM, heldService);
+      await flush();
+
+      expect(heatWrites(h, BEDROOM).map((call) => call.service)).toEqual([
+        "climate.set_hvac_mode",
+        "climate.set_temperature",
+        "climate.set_preset_mode",
+        "climate.set_hvac_mode",
+        "climate.set_temperature",
+        "climate.set_preset_mode",
+      ]);
+      expect(h.roomLimits.summary()[BEDROOM].lastDelivered).toBe("heat");
+    });
+  }
+
+  test("a self-off re-arms the room-limits tick so the restart needs no further event", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    h.sendConditions(21.5, 5.0); // continuation
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(3);
+
+    h.sendUnitMode(BEDROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(true);
+
+    // No new room/hall event: the tick armed by the self-off observation wakes
+    // at the minimum-off deadline and rejoins the active cycle.
+    h.advance(600_000);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(6);
+
+    // No busy loop: further time without changes sends nothing more.
+    h.advance(60_000);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(6);
+  });
+
+  test("a self-off discovered on a reconnect snapshot starts the minimum-off", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(heatWrites(h, LIVING_ROOM).length).toBe(3);
+
+    // The live off event was missed; the reconnect snapshot sees the unit off.
+    h.sendReconnected([
+      { entityId: LIVING_ROOM, state: "off" },
+      { entityId: BEDROOM, state: "heat" },
+    ]);
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(LIVING_ROOM)).toBe(true);
+    expect(
+      h.roomLimits
+        .status()
+        .rooms.find((entry) => entry.entityId === LIVING_ROOM)?.lastDelivered,
+    ).toBeUndefined();
+
+    // Still inside the minimum-off window: no restart yet.
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    expect(heatWrites(h, LIVING_ROOM).length).toBe(3);
+
+    h.advance(600_000);
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    expect(heatWrites(h, LIVING_ROOM).length).toBe(6);
+  });
+
+  test("an off->heat flicker restores ownership and the exclusion still stops the unit", async () => {
+    const options = roomOptions();
+    options.heating.rules = [
+      {
+        conditions: { outdoorTemp: { gt: 10 } },
+        actions: { includeUnits: [LIVING_ROOM] },
+      },
+    ];
+    const h = harness(options);
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(3);
+
+    h.sendUnitMode(BEDROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(true);
+    h.sendUnitMode(BEDROOM, "heat");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(false);
+    expect(h.roomLimits.summary()[BEDROOM].lastDelivered).toBe("heat");
+
+    h.sendConditions(21.5, 11.0); // continuation: outdoor exclusion
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+  });
+
+  test("a live off racing an outdoor exclusion stop is not a self-off", async () => {
+    const options = roomOptions();
+    options.heating.rules = [
+      {
+        conditions: { outdoorTemp: { gt: 10 } },
+        actions: { includeUnits: [LIVING_ROOM] },
+      },
+    ];
+    const h = harness(options);
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    const cooldownBefore = h.roomLimits.cooldownUntil(BEDROOM);
+
+    h.ha.deferOffAck = true;
+    h.sendConditions(21.5, 11.0); // continuation: stopExcludedHeatingUnits
+    await waitUntil(() => h.ha.pendingOffAcks() > 0);
+    h.sendUnitMode(BEDROOM, "off"); // live off before acknowledgement
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(false);
+    expect(h.roomLimits.cooldownUntil(BEDROOM) ?? null).toBe(
+      cooldownBefore ?? null,
+    );
+
+    h.ha.releaseOffAck();
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+    expect(
+      h.roomLimits
+        .status()
+        .rooms.find((entry) => entry.entityId === BEDROOM)?.lastDelivered,
+    ).toBe("off");
+  });
+
+  test("a live off racing executeHeating's exclusion stop is not a self-off", async () => {
+    const options = roomOptions();
+    options.heating.rules = [
+      {
+        conditions: { outdoorTemp: { gt: 10 } },
+        actions: { includeUnits: [LIVING_ROOM] },
+      },
+    ];
+    const h = harness(options);
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    const cooldownBefore = h.roomLimits.cooldownUntil(BEDROOM);
+
+    h.ha.deferOffAck = true;
+    h.sendConditions(21.0, 11.0); // start-eligible: executeHeating exclusion
+    await waitUntil(() => h.ha.pendingOffAcks() > 0);
+    h.sendUnitMode(BEDROOM, "off");
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(false);
+    expect(h.roomLimits.cooldownUntil(BEDROOM) ?? null).toBe(
+      cooldownBefore ?? null,
+    );
+
+    h.ha.releaseOffAck();
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+    expect(
+      h.roomLimits
+        .status()
+        .rooms.find((entry) => entry.entityId === BEDROOM)?.lastDelivered,
+    ).toBe("off");
+  });
+
+  test("an outdoor exclusion stop records the external off on the room record", async () => {
+    const options = roomOptions();
+    options.heating.rules = [
+      {
+        conditions: { outdoorTemp: { gt: 10 } },
+        actions: { includeUnits: [LIVING_ROOM] },
+      },
+    ];
+    const h = harness(options);
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(3);
+    const cooldownBefore = h.roomLimits.cooldownUntil(BEDROOM);
+
+    // Hall in band + outdoor > 10: continuation reconcileRoomSelection calls
+    // stopExcludedHeatingUnits (not executeHeating's own exclusion batch).
+    h.sendConditions(21.5, 11.0);
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+    const room = h.roomLimits
+      .status()
+      .rooms.find((entry) => entry.entityId === BEDROOM);
+    expect(room?.lastDelivered).toBe("off");
+    expect(room?.selfStopped).toBeFalsy();
+    expect(h.roomLimits.wasRoomLimitStopped(BEDROOM)).toBe(false);
+    // An exclusion is not a room-limit stop: no new cooldown is started.
+    expect(h.roomLimits.cooldownUntil(BEDROOM) ?? null).toBe(
+      cooldownBefore ?? null,
+    );
+
+    h.reportRoom(BEDROOM, 20.0);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(3);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reconcile queue guard (phantom off-dedupe batches)
+// ---------------------------------------------------------------------------
+
+describe("Room limits - reconcile queue guard", () => {
+  const lastWireService = (
+    h: Harness,
+    entityId: string,
+  ): string | undefined => {
+    const wire = h.ha.wireFor(entityId);
+    return wire[wire.length - 1];
+  };
+
+  const servicesAfterLastOff = (h: Harness, entityId: string): string[] => {
+    const wire = h.ha.wireFor(entityId);
+    const lastOff = wire.lastIndexOf("climate.turn_off");
+    return wire.slice(lastOff + 1);
+  };
+
+  const releaseToNextHeatingStep = async (h: Harness): Promise<void> => {
+    h.ha.releaseGetState();
+    h.ha.deferGetState = true;
+    await waitUntil(() => h.ha.pendingGetState() > 0);
+  };
+
+  test("a warm room in idle still gets exactly one off", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.5, 5.0); // hall satisfied: idle
+    await flush();
+    expect(h.state).toBe("idle");
+
+    h.reportRoom(BEDROOM, 22.0);
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+    h.reportRoom(BEDROOM, 22.1);
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+  });
+
+  test("a warm room in continuation still gets exactly one off", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(3);
+
+    h.sendConditions(21.5, 5.0);
+    await flush();
+    h.reportRoom(BEDROOM, 22.0);
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+    h.reportRoom(BEDROOM, 22.1);
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+  });
+
+  for (const hall of [21.0, 21.5]) {
+    for (const step of ["mode", "temperature", "preset"] as const) {
+      test(`a room turning warm during a restart at ${step} (hall ${hall}) ends with turn_off`, async () => {
+        const h = harness(roomOptions());
+        h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+        h.sendConditions(21.0, 5.0);
+        await flush();
+        advanceStartup(h);
+        await flush();
+
+        // Room-limit stop (lastDelivered = "off"), then release below resume.
+        h.reportRoom(BEDROOM, 22.0);
+        await flush();
+        expect(turnOffs(h, BEDROOM)).toBe(1);
+        h.sendConditions(hall, 5.0);
+        await flush();
+        h.reportRoom(BEDROOM, 20.6);
+        await flush();
+
+        // Hold the restart batch at the requested heating step.
+        h.ha.deferGetState = true;
+        const heatWireBefore = h.ha
+          .wireFor(BEDROOM)
+          .filter((service) => service !== "climate.turn_off").length;
+        h.advance(600_000); // cooldown elapses; the room-limit tick restarts
+        await waitUntil(() => h.ha.pendingGetState() > 0);
+        if (step === "temperature" || step === "preset") {
+          await releaseToNextHeatingStep(h);
+        }
+        if (step === "preset") await releaseToNextHeatingStep(h);
+
+        // Check the restart is blocked in that step before the warm reading.
+        expect(h.ha.pendingGetState()).toBe(1);
+        const expectedDelivered =
+          step === "mode" ? 0 : step === "temperature" ? 1 : 2;
+        expect(
+          h.ha
+            .wireFor(BEDROOM)
+            .filter((service) => service !== "climate.turn_off").length -
+            heatWireBefore,
+        ).toBe(expectedDelivered);
+
+        h.reportRoom(BEDROOM, 22.0); // room turns warm during the restart
+        await flush();
+        h.ha.releaseGetState();
+        await flush();
+
+        expect(lastWireService(h, BEDROOM)).toBe("climate.turn_off");
+        expect(servicesAfterLastOff(h, BEDROOM)).toEqual([]);
+        expect(turnOffs(h, BEDROOM)).toBe(2);
+      });
+    }
+  }
+
+  test("a failed warm stop in continuation retries after 60 s without a new reading", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    h.sendConditions(21.5, 5.0);
+    await flush();
+
+    h.ha.failNext.set(`${BEDROOM}::climate.turn_off`, 3);
+    h.reportRoom(BEDROOM, 22.0);
+    await waitUntil(
+      () => h.ha.attemptsFor(BEDROOM, "climate.turn_off") >= 3,
+    );
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(0);
+    expect(h.roomLimits.isPendingOff(BEDROOM)).toBe(true);
+
+    // No new reading: the bounded retry deadline wakes the machine.
+    h.advance(60_000);
+    await waitUntil(() => turnOffs(h, BEDROOM) >= 1);
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+    expect(h.roomLimits.isPendingOff(BEDROOM)).toBe(false);
+  });
+
+  test("a failed warm stop in idle retries after 60 s without a new reading", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.5, 5.0);
+    await flush();
+    expect(h.state).toBe("idle");
+
+    h.ha.failNext.set(`${BEDROOM}::climate.turn_off`, 3);
+    h.reportRoom(BEDROOM, 22.0);
+    await waitUntil(
+      () => h.ha.attemptsFor(BEDROOM, "climate.turn_off") >= 3,
+    );
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(0);
+    expect(h.roomLimits.isPendingOff(BEDROOM)).toBe(true);
+
+    h.advance(60_000);
+    await waitUntil(() => turnOffs(h, BEDROOM) >= 1);
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+    expect(h.roomLimits.isPendingOff(BEDROOM)).toBe(false);
+  });
+
+  test("a normal restart in continuation still works when the queue is empty", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(3);
+
+    h.reportRoom(BEDROOM, 22.0);
+    await flush();
+    expect(turnOffs(h, BEDROOM)).toBe(1);
+    h.sendConditions(21.5, 5.0);
+    h.reportRoom(BEDROOM, 20.6);
+    await flush();
+    h.advance(600_000);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(6);
+  });
+
+  test("a self-stopped restart in continuation still works when the queue is empty", async () => {
+    const h = harness(roomOptions());
+    h.reportRooms({ [LIVING_ROOM]: 20.0, [BEDROOM]: 20.0 });
+    h.sendConditions(21.0, 5.0);
+    await flush();
+    advanceStartup(h);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(3);
+
+    h.sendConditions(21.5, 5.0);
+    await flush();
+    h.sendUnitMode(BEDROOM, "off"); // sleep timer switches the unit off
+    await flush();
+    expect(h.roomLimits.wasSelfStopped(BEDROOM)).toBe(true);
+
+    h.advance(600_000);
+    h.sendConditions(21.5, 5.0);
+    await flush();
+    expect(heatWrites(h, BEDROOM).length).toBe(6);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // All rooms limited / defrost evidence
 // ---------------------------------------------------------------------------
 

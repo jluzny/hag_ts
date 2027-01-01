@@ -32,6 +32,10 @@ hvacOptions:
     - entityId: "climate.living_room_ac"
       enabled: true
       defrost: true
+      # Living room setpoint 21 -> 22; its own thermostat governs at the
+      # setpoint; whole degree because the unit's target_temp_step is 1.0.
+      # Applies to cooling too: 25 -> 26 — review before the cooling season.
+      temperatureCorrection: 1.0
       heatingTemperatureSensor: "sensor.living_room_ac_temperature"
       reportingMode: "change_only"
     - entityId: "climate.bedroom_ac"

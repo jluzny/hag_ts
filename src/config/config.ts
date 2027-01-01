@@ -247,7 +247,7 @@ export const HvacEntitySchema = z.object({
     .max(5.0)
     .optional()
     .describe(
-      "Temperature correction in Celsius applied to heating target (-5.0 to +5.0)",
+      "Temperature correction in Celsius applied to heating and cooling targets (-5.0 to +5.0)",
     ),
   heatingTemperatureSensor: z
     .string()
